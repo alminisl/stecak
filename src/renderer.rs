@@ -194,7 +194,12 @@ impl Renderer {
 
         let caps = surface.get_capabilities(&adapter);
         // Non-sRGB format: terminal colors are specified in sRGB and blended as-is, like other terminals.
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        // 8-bit alpha first: Rgb10a2 (first on some Linux GPUs) has 4 alpha levels, so 80% opacity became 67% and 85% became opaque.
+        let format = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm]
+            .into_iter()
+            .find(|f| caps.formats.contains(f))
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .unwrap_or(caps.formats[0]);
         let alpha_mode = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied, wgpu::CompositeAlphaMode::Inherit]
             .into_iter()
             .find(|m| caps.alpha_modes.contains(m))

@@ -52,6 +52,8 @@ mod theme;
 mod theme_editor;
 mod update;
 mod welcome;
+#[cfg(target_os = "linux")]
+mod wl_blur;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -3963,7 +3965,13 @@ fn apply_blur(window: &Window, radius: i32, dark: bool) {
             let _ = win_blur(window, None);
         }
     }
-    // Linux: blur is a compositor feature (KDE/Hyprland/Picom rules); transparency alone works.
+    // Linux: ask the Wayland compositor for blur, like kitty: ext-background-effect (KWin 6.8+),
+    // else winit's org_kde_kwin_blur (older KWin). The compositor sets the strength, so `radius`
+    // is only on/off here. shortcut: X11 and Hyprland/Picom need compositor rules.
+    #[cfg(target_os = "linux")]
+    if !wl_blur::set(window, radius > 0) {
+        window.set_blur(radius > 0);
+    }
     let _ = (window, radius, dark);
 }
 

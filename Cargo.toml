@@ -1,6 +1,6 @@
 [package]
 name = "stecak"
-version = "0.2.31"
+version = "0.2.32"
 edition = "2024"
 description = "A fast, lightweight GPU terminal emulator"
 license = "MIT"
@@ -47,6 +47,10 @@ objc2 = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06", "accesskit_unix", "async-io"] }
 wgpu = { version = "30", default-features = false, features = ["gles"] }
+# Background blur on KWin 6.8+ (ext-background-effect-v1); all already in the tree via winit.
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 # Native menus: the macOS menu bar, and right-click / "▾" popups on macOS and Windows.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]

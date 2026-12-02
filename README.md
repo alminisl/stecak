@@ -265,7 +265,7 @@ bosancica:
 |---|---|---|
 | macOS | ✅ verified (Metal, post-multiplied alpha) | ✅ window-server blur (same approach as Ghostty) |
 | Windows 10/11 | ✅ DX12 composition swapchain, premultiplied alpha (same approach as Windows Terminal) | Acrylic / blur via `window-vibrancy` |
-| Linux Wayland | ✅ via compositor alpha | compositor-dependent (KDE, Hyprland rules) |
+| Linux Wayland | ✅ via compositor alpha | ✅ KDE (`ext-background-effect` on KWin 6.8+, `org_kde_kwin_blur` before; strength set in KWin); Hyprland needs rules |
 | Linux X11 | needs a compositing WM (picom, KWin, Mutter) | compositor rules |
 
 Windows uses DX12 even when Vulkan is available, because Vulkan swapchains there are always opaque. Set `WGPU_BACKEND=vulkan` to override.
