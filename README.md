@@ -156,6 +156,7 @@ file and opens it. See [`config.example.yaml`](config.example.yaml).
 | K | clear scrollback |
 | = / - / 0 | font size bigger / smaller / reset |
 | Shift+A / Shift+S | agent split / session browser |
+| J | show / hide the agent chat panel (Ctrl+Shift+J elsewhere) |
 | I / Shift+E / Shift+L | ask AI for a command / explain last error / send selection to agent (Ctrl+Shift+I / X / L elsewhere) |
 | Shift+P | command palette |
 | Shift+B | Bosančica mode on/off |
@@ -207,10 +208,13 @@ The image is decoded on a worker thread and resized to the window, so a 4K wallp
 - **Shift+Enter** inserts a newline in agent prompts.
 - **Clickable links:** links that agents print as OSC 8 hyperlinks, plus plain URLs, open with Cmd+click.
 - **Agent split:** **Cmd+Shift+A** opens your agent in a split, in the current folder (`agent.command`, default `claude`).
+- **Agent chat toggle (⌘J):** shows the tab's agent as a panel on the right, and hides it again. A hidden agent keeps running and keeps its conversation; with no agent in the tab, ⌘J opens one.
 - **Session browser:** **Cmd+Shift+S** lists your saved Claude Code and Codex sessions, newest first, with ● on live ones. Type to search. Enter or a click resumes a session in a new tab, in its folder.
 - **No flicker:** agent UIs redraw constantly, and synchronized output (mode 2026) is supported.
 - **Ask AI for a command (⌘I):** describe what you want ("find files over 100 MB here") and the command is typed at your prompt for you to check. It's never run for you. This uses `claude -p` (`agent.ask_command`), so there's no API key to set up.
 - **Explain last error (⌘⇧E):** the last command, its exit code and its output go to your agent, which explains what went wrong. If no agent is open in the tab, one opens in a split. This needs zsh shell integration (on by default). Without it, the agent gets what's on screen instead.
+- **Fix it when a command fails:** after a command exits with an error, a chip at the bottom right of the pane offers **Explain** (same as ⌘⇧E) and **✦ Fix**, which asks `agent.ask_command` for a corrected command and types it at your prompt, never run. Typing anything puts the chip away. Also in the palette as "Fix last command with AI". Needs zsh shell integration.
+- **Secrets stay local:** whatever goes from the terminal to AI (Explain, Fix, Send selection) has API keys, tokens (GitHub, OpenAI/Anthropic, AWS, Slack, Stripe, JWTs…), `PASSWORD=`/`--password` values, `Bearer` tokens, passwords in URLs and private-key blocks replaced with `[REDACTED]` first. It's pattern-based, so a secret in an unknown format with no telltale name can still get through.
 - **Send selection to agent (⌘⇧L):** pastes the selected text (or, with nothing selected, the last command and its output) into the agent as context, so you can type your question after it.
 - **Context bar:** while Claude Code runs in the tab, a bar under the panes fills up as its context window does, colored by what's in it (system prompt, tools, MCP, memory files, skills, messages) with the autocompact buffer marked at the end, plus tokens used, % of the window and % left until auto-compact. Hover it for the full breakdown. The live total comes from the session transcript; the breakdown comes from running Claude Code's own `/context` in that folder in the background (no API call, refreshed every 10 minutes). Sessions under a separate `CLAUDE_CONFIG_DIR` (e.g. `~/.claude-personal`) are found too: every `~/.claude*` folder is searched. Turn it off with `agent.context_bar: false` or in Settings.
 - **Memories (claude-mem):** while the [claude-mem](https://github.com/thedotmack/claude-mem) worker runs, the context bar shows how many memories it holds (◈ 629 memories). Hover it to see the project's newest ones: type (bugfix, feature, discovery, change, refactor, decision), title, age and summary. Click it, or run **Memory: open claude-mem viewer** from the palette, to open claude-mem's viewer.

@@ -24,6 +24,8 @@ pub enum Action {
     ClearScrollback,
     ToggleBosancica,
     AgentSplit,
+    /// Show / hide the tab's agent as a side panel (opening one if there's none).
+    ToggleAgent,
     Shortcuts,
     Sessions,
     Palette,
@@ -101,6 +103,7 @@ fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Action> {
         "k" => Action::ClearScrollback,
         "b" if shift || !mac => Action::ToggleBosancica,
         "a" if shift || !mac => Action::AgentSplit,
+        "j" => Action::ToggleAgent,
         "s" if shift || !mac => Action::Sessions,
         // iTerm2 conventions: Cmd+Shift+]/[ = tabs, Cmd+]/[ = panes.
         "]" | "}" if shift => Action::NextTab,

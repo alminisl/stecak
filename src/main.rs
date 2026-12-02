@@ -109,11 +109,13 @@ struct Tab {
     color: Option<usize>,
     /// Only the focused pane is laid out and drawn.
     zoomed: bool,
+    /// The agent panel hidden with ⌘J: still running, just out of the layout.
+    hidden_agent: Option<PaneId>,
 }
 
 impl Tab {
     fn new(root: Node, focus: PaneId) -> Self {
-        Tab { root, focus, context_bar: false, herdr: false, name: None, color: None, zoomed: false }
+        Tab { root, focus, context_bar: false, herdr: false, name: None, color: None, zoomed: false, hidden_agent: None }
     }
 }
 
@@ -226,6 +228,10 @@ struct App {
     search_gen: u64,
     settings: Settings,
     editor: theme_editor::Editor,
+    /// "✗ exit 1 · Explain · Fix" chip on the focused pane: (pane, Explain, Fix) as drawn.
+    fail_chip: Option<(PaneId, Rect, Rect)>,
+    /// Per pane, the failed command (`CommandRecord::seq`) whose chip was used or typed past.
+    fail_dismissed: HashMap<PaneId, u64>,
     sessions: browser::Browser,
     /// Where the browser's rows were last drawn: (panel rect, first row y, row height, first index).
     sessions_layout: Option<(Rect, f32, f32, usize)>,
@@ -349,6 +355,8 @@ impl App {
             search_gen: 0,
             settings: Settings::default(),
             editor: Default::default(),
+            fail_chip: None,
+            fail_dismissed: HashMap::new(),
             sessions: browser::Browser::default(),
             sessions_layout: None,
             palette: palette::Palette::default(),
@@ -523,12 +531,18 @@ impl App {
         let Some(ti) = self.tabs.iter().position(|t| {
             let mut ids = vec![];
             t.root.leaves(&mut ids);
-            ids.contains(&id)
+            ids.contains(&id) || t.hidden_agent == Some(id)
         }) else {
             return;
         };
         self.panes.remove(&id);
         self.caches.remove(&id);
+        self.fail_dismissed.remove(&id);
+        if self.tabs[ti].hidden_agent == Some(id) {
+            // A hidden agent exited: nothing on screen changes.
+            self.tabs[ti].hidden_agent = None;
+            return;
+        }
         if self.search.pane == id {
             self.search.close();
         }
@@ -540,7 +554,11 @@ impl App {
                 tab.focus = tab.root.first_leaf();
             }
         } else {
-            self.tabs.remove(ti);
+            // The tab's last visible pane closed: its hidden agent goes with it.
+            if let Some(hidden) = self.tabs.remove(ti).hidden_agent {
+                self.panes.remove(&hidden);
+                self.caches.remove(&hidden);
+            }
             if self.tabs.is_empty() {
                 event_loop.exit();
                 return;
@@ -1020,6 +1038,68 @@ impl App {
         ids.into_iter().find(|&id| !self.is_agent_pane(id))
     }
 
+    /// ⌘J: hide the tab's agent (it keeps running), bring a hidden one back, or open one,
+    /// as a panel on the right of the whole tab.
+    fn toggle_agent(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let shown = match tab.hidden_agent.filter(|id| self.panes.contains_key(id)) {
+            Some(id) => Some(id),
+            None => match self.agent_pane_in_tab() {
+                Some(id) => {
+                    let tab = &mut self.tabs[self.active];
+                    // An agent alone in its tab has nothing to slide away from.
+                    if tab.root.remove(id) {
+                        tab.hidden_agent = Some(id);
+                        tab.zoomed = false;
+                        if tab.focus == id {
+                            tab.focus = tab.root.first_leaf();
+                        }
+                    }
+                    None
+                }
+                None => {
+                    let cmd = self.config.agent.command.clone();
+                    let shell = self.focused_pane().map(|p| p.shell.clone());
+                    self.spawn_pane(Some(&cmd), None, shell)
+                }
+            },
+        };
+        if let Some(id) = shown {
+            let tab = &mut self.tabs[self.active];
+            tab.hidden_agent = None;
+            let root = std::mem::replace(&mut tab.root, Node::Leaf(id));
+            tab.root = Node::Split { dir: Dir::Horizontal, ratio: 0.6, a: Box::new(root), b: Box::new(Node::Leaf(id)) };
+            tab.focus = id;
+            tab.zoomed = false;
+        }
+        self.resize_all();
+        self.mark_dirty();
+    }
+
+    /// Typing (or using the chip) puts the focused pane's failure chip away.
+    fn dismiss_fail_chip(&mut self) {
+        let Some(id) = self.focused_id() else { return };
+        if let Some(seq) = self.panes.get(&id).and_then(|p| p.last_command.lock().as_ref().map(|r| r.seq)) {
+            if self.fail_dismissed.insert(id, seq) != Some(seq) {
+                self.mark_dirty();
+            }
+        }
+    }
+
+    /// Ask the model for a corrected version of the last failed command and type it at the
+    /// prompt (never run), through the Ask AI bar.
+    fn fix_last_command(&mut self) {
+        let Some(id) = self.shell_pane_in_tab() else { return };
+        let Some(p) = self.panes.get(&id) else { return };
+        let Some(record) = p.last_command.lock().clone().filter(|r| r.exit != 0) else { return };
+        let cwd = p.cwd();
+        self.dismiss_fail_chip();
+        let generation = self.ask.generation + 1;
+        self.ask = Ask { open: true, pane: id, query: format!("fix {}", record.command), busy: true, generation, error: None };
+        ai::ask_async(&self.config.agent.ask_command, &ai::fix_task(&record), cwd, id, generation, self.proxy.clone());
+        self.mark_dirty();
+    }
+
     fn explain_last_error(&mut self) {
         let Some(p) = self.shell_pane_in_tab().and_then(|id| self.panes.get(&id)) else { return };
         let record = p.last_command.lock().clone();
@@ -1223,6 +1303,9 @@ impl App {
     }
 
     fn handle_action(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        if matches!(action, Action::Write(_) | Action::Paste) {
+            self.dismiss_fail_chip();
+        }
         match action {
             Action::NewTab => self.new_tab(),
             Action::ClosePane => {
@@ -1247,6 +1330,7 @@ impl App {
                 let cmd = self.config.agent.command.clone();
                 self.split(Dir::Horizontal, Some(&cmd));
             }
+            Action::ToggleAgent => self.toggle_agent(),
             Action::Sessions => {
                 self.sessions.open();
                 self.mark_dirty();
@@ -1417,6 +1501,8 @@ impl App {
             "split-right" => Action::Split(Dir::Horizontal),
             "split-down" => Action::Split(Dir::Vertical),
             "agent" => Action::AgentSplit,
+            "toggle-agent" => Action::ToggleAgent,
+            "fix-command" => return self.fix_last_command(),
             "sessions" => Action::Sessions,
             "close" => Action::ClosePane,
             "copy" => Action::Copy,
@@ -1950,6 +2036,10 @@ impl App {
 
     fn on_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         let (x, y) = self.mouse;
+        if let Some((_, explain, _)) = self.fail_chip.filter(|(_, e, f)| button == MouseButton::Left && (e.contains(x, y) || f.contains(x, y))) {
+            self.dismiss_fail_chip();
+            return if explain.contains(x, y) { self.explain_last_error() } else { self.fix_last_command() };
+        }
         // The theme editor is modal: it takes every click while open.
         if self.editor.open {
             if button == MouseButton::Left {
@@ -2388,6 +2478,7 @@ impl App {
         let (win_w, win_h) = r.size();
         let opacity = config.window.opacity.clamp(0.0, 1.0);
         r.begin();
+        self.fail_chip = None;
 
         // Background: optional image, then the theme color as a tint over it.
         let clear = if let Some((iw, ih)) = r.image_size {
@@ -2450,6 +2541,12 @@ impl App {
             }
             if self.ask.open && self.ask.pane == g.id {
                 draw_ask_bar(r, theme, &self.ask, g, now, &config.agent.ask_command);
+            } else if is_focus {
+                let failed = panes.get(&g.id).and_then(|p| p.last_command.lock().as_ref().filter(|c| c.exit != 0).map(|c| (c.seq, c.exit)));
+                if let Some((_, exit)) = failed.filter(|(seq, _)| self.fail_dismissed.get(&g.id) != Some(seq)) {
+                    let (explain, fix) = draw_fail_chip(r, theme, g, exit);
+                    self.fail_chip = Some((g.id, explain, fix));
+                }
             }
         }
         // IME: show the text being composed at the cursor, and tell the OS where the cursor is
@@ -3202,6 +3299,33 @@ fn draw_context_bar(r: &mut Renderer, theme: &Theme, used: Option<&(u64, String)
 }
 
 /// The Ask AI bar at the bottom of the pane.
+/// Bottom-right of the pane after a command fails: "✗ exit N   Explain   Fix".
+/// Returns the Explain and Fix button rects.
+fn draw_fail_chip(r: &mut Renderer, theme: &Theme, g: &PaneGeom, exit: i32) -> (Rect, Rect) {
+    let (cw, ch) = r.cell();
+    let s = r.scale;
+    let h = (ch * 1.6).round();
+    let label = format!("✗ exit {exit}");
+    let width = |r: &Renderer, t: &str| r.text_end(t, 0.0, f32::MAX);
+    let pad = (10.0 * s).round();
+    let (ew, fw) = (width(r, "Explain") + 2.0 * pad, width(r, "✦ Fix") + 2.0 * pad);
+    let w = pad + width(r, &label) + pad + ew + 4.0 * s + fw + 4.0 * s;
+    let (x, y) = ((g.rect.x + g.rect.w - w - cw).round(), (g.rect.y + g.rect.h - h - ch * 0.4).round());
+    let ty = y + ((h - ch) / 2.0).round();
+    r.shape(renderer::Shape::Fill, x - 8.0 * s, y - 4.0 * s, w + 16.0 * s, h + 14.0 * s, h / 2.0 + 8.0 * s, 10.0 * s, [0.0, 0.0, 0.0, 0.35]);
+    r.rounded(x, y, w, h, h / 2.0, rgba(theme.tab_bar, 0.98));
+    r.text(&label, x + pad, ty, x + w, rgba(theme.palette[1], 1.0));
+    let inner = h - 8.0 * s;
+    let explain = Rect { x: x + w - fw - 4.0 * s - ew - 4.0 * s, y: y + 4.0 * s, w: ew, h: inner };
+    let fix = Rect { x: x + w - fw - 4.0 * s, y: y + 4.0 * s, w: fw, h: inner };
+    r.rounded(explain.x, explain.y, explain.w, explain.h, inner / 2.0, rgba(theme.fg, 0.08));
+    r.text("Explain", explain.x + pad, ty, explain.x + explain.w, rgba(theme.fg, 0.9));
+    r.rounded(fix.x, fix.y, fix.w, fix.h, inner / 2.0, rgba(theme.palette[4], 1.0));
+    let on_accent = if theme::luma(theme.palette[4]) > 0.55 { [0.06, 0.06, 0.08, 1.0] } else { [1.0; 4] };
+    r.text("✦ Fix", fix.x + pad, ty, fix.x + fix.w, on_accent);
+    (explain, fix)
+}
+
 fn draw_ask_bar(r: &mut Renderer, theme: &Theme, ask: &Ask, g: &PaneGeom, now: u64, command: &str) {
     let (cw, ch) = r.cell();
     let h = (ch * 1.5).round();

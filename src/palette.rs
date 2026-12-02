@@ -33,6 +33,8 @@ const ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("Explain last error with the agent", "⌘⇧E", "Ctrl+Shift+X", "explain-error"),
     ("Send selection to agent", "⌘⇧L", "Ctrl+Shift+L", "send-to-agent"),
     ("Open agent in split", "⌘⇧A", "Ctrl+Shift+A", "agent"),
+    ("Toggle agent chat", "⌘J", "Ctrl+Shift+J", "toggle-agent"),
+    ("Fix last command with AI", "", "", "fix-command"),
     ("Sessions: resume Claude / Codex", "⌘⇧S", "Ctrl+Shift+S", "sessions"),
     ("New tab", "⌘T", "Ctrl+Shift+T", "new-tab"),
     ("Split right", "⌘D", "Ctrl+Shift+D", "split-right"),

@@ -2,6 +2,9 @@
 //! key, HTTP client or TLS stack:
 //! - "Ask AI" (⌘I): describe a task, get a shell command typed at your prompt (never run).
 //! - "Explain last error" (⌘⇧E): the last command, its exit code and output go to the agent.
+//! - "Fix last command": a corrected command is typed at the prompt (never run).
+//! - Everything taken from the terminal is passed through `redact` first, so API keys,
+//!   tokens and passwords that a command printed don't leave the machine.
 //! - Shell integration: zsh reports where each command starts and ends (OSC 133), which is
 //!   how we know what the last command printed.
 
@@ -18,6 +21,8 @@ pub struct CommandRecord {
     pub exit: i32,
     /// Raw output bytes (escape sequences included), tail only.
     pub output: Vec<u8>,
+    /// Counts finished commands in the pane (1, 2, …), to tell one failure from the next.
+    pub seq: u64,
 }
 
 /// Raw output kept per command: enough for an error and its context, never the whole flood.
@@ -30,6 +35,7 @@ const OUTPUT_CAP: usize = 32 * 1024;
 pub struct CommandTracker {
     capturing: bool,
     current: CommandRecord,
+    finished: u64,
 }
 
 impl CommandTracker {
@@ -58,6 +64,8 @@ impl CommandTracker {
                 Some("D") if self.capturing => {
                     self.capturing = false;
                     self.current.exit = parts.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+                    self.finished += 1;
+                    self.current.seq = self.finished;
                     done = Some(std::mem::take(&mut self.current));
                 }
                 // A new prompt without D (e.g. Ctrl+C at the prompt): nothing finished.
@@ -147,19 +155,114 @@ pub fn explain_prompt(record: Option<&CommandRecord>, screen: &str, cwd: Option<
         Some(r) => {
             let out = tail(&plain_text(&r.output), 80, 6000);
             let status = if r.exit == 0 { "it exited with status 0".to_string() } else { format!("it failed with exit code {}", r.exit) };
-            format!(
+            redact(&format!(
                 "I ran this command in my terminal{wd} and {status}:\n```\n$ {}\n{out}\n```\nExplain briefly what went wrong and how to fix it.",
                 r.command
-            )
+            ))
         }
-        None => format!("Here's the end of my terminal{wd}:\n```\n{}\n```\nExplain briefly what went wrong in the last command and how to fix it.", tail(screen, 60, 6000)),
+        None => redact(&format!("Here's the end of my terminal{wd}:\n```\n{}\n```\nExplain briefly what went wrong in the last command and how to fix it.", tail(screen, 60, 6000))),
     }
+}
+
+/// The "Ask AI" task for "Fix last command".
+pub fn fix_task(r: &CommandRecord) -> String {
+    let out = tail(&plain_text(&r.output), 40, 3000);
+    redact(&format!("This command failed with exit code {}: {}\nIts output ended with:\n{out}\nGive the corrected command.", r.exit, r.command))
+}
+
+const MASK: &str = "[REDACTED]";
+
+/// Prefixes of well-known credentials (OpenAI/Anthropic, GitHub, GitLab, Slack, AWS, Google,
+/// Hugging Face, npm, PyPI, Stripe, SendGrid).
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-", "sk_live_", "rk_live_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "AKIA", "ASIA", "AIza", "hf_", "npm_",
+    "pypi-", "SG.",
+];
+
+/// Variable / option names whose value is a secret: `API_KEY=…`, `--password …`, `token: …`.
+fn sensitive_name(name: &str) -> bool {
+    let n = name.trim_start_matches('-').to_ascii_uppercase().replace('-', "_");
+    ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY", "CREDENTIAL"].iter().any(|k| n.contains(k))
+}
+
+fn looks_secret(tok: &str) -> bool {
+    let jwt = tok.starts_with("eyJ") && tok.matches('.').count() == 2 && tok.len() > 30;
+    jwt || SECRET_PREFIXES.iter().any(|p| tok.starts_with(p) && tok.len() >= p.len() + 12)
+}
+
+/// Mask credentials in text bound for an AI model: known token formats, values of
+/// secret-sounding variables and options, `Bearer` tokens, passwords in URLs and private-key
+/// blocks. shortcut: pattern-based, so an unlabeled secret in an unknown format gets through;
+/// add prefixes here as they come up.
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_key = false;
+    for line in text.split_inclusive('\n') {
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_key = !line.contains("-----END");
+            out.push_str("[REDACTED PRIVATE KEY]\n");
+            continue;
+        }
+        if in_key {
+            in_key = !line.contains("-----END");
+            continue;
+        }
+        // Tokens split on whitespace, quotes and commas; separators are kept as they are.
+        let mut mask_next = false;
+        let mut start = 0;
+        for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+            if i < line.len() && !(c.is_whitespace() || "\"'`,;".contains(c)) {
+                continue;
+            }
+            let tok = &line[start..i];
+            if !tok.is_empty() {
+                let (masked, next) = redact_token(tok, mask_next);
+                out.push_str(&masked);
+                mask_next = next;
+            }
+            if i < line.len() {
+                out.push(c);
+            }
+            start = i + c.len_utf8();
+        }
+    }
+    out
+}
+
+/// One token: (what to print, whether the next token is a secret).
+fn redact_token(tok: &str, is_value: bool) -> (std::borrow::Cow<'_, str>, bool) {
+    use std::borrow::Cow;
+    if is_value || looks_secret(tok) {
+        return (Cow::Borrowed(MASK), false);
+    }
+    if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
+        return (Cow::Borrowed(tok), true);
+    }
+    // NAME=value, name:value, or NAME= / name: with the value in the next token.
+    if let Some(i) = tok.find(['=', ':']).filter(|&i| sensitive_name(&tok[..i])) {
+        let value = &tok[i + 1..];
+        return if value.is_empty() { (Cow::Borrowed(tok), true) } else { (Cow::Owned(format!("{}{MASK}", &tok[..=i])), false) };
+    }
+    // `--password value`
+    if tok.starts_with('-') && sensitive_name(tok) {
+        return (Cow::Borrowed(tok), true);
+    }
+    // scheme://user:password@host
+    if let Some(p) = tok.find("://") {
+        let auth_start = p + 3;
+        if let Some(at) = tok[auth_start..].find('@') {
+            if let Some(colon) = tok[auth_start..auth_start + at].find(':') {
+                return (Cow::Owned(format!("{}{MASK}{}", &tok[..auth_start + colon + 1], &tok[auth_start + at..])), false);
+            }
+        }
+    }
+    (Cow::Borrowed(tok), false)
 }
 
 /// What "Send selection to agent" pastes (not submitted, so you can add your question).
 pub fn context_snippet(selection: &str, cwd: Option<&Path>) -> String {
     let wd = cwd.map(|p| format!(" (in {})", crate::browser::tilde(p))).unwrap_or_default();
-    format!("From my terminal{wd}:\n```\n{}\n```\n", selection.trim_end())
+    format!("From my terminal{wd}:\n```\n{}\n```\n", redact(selection.trim_end()))
 }
 
 fn command_prompt(task: &str, cwd: Option<&Path>) -> String {
@@ -377,7 +480,7 @@ mod tests {
 
     #[test]
     fn explain_prompt_has_command_and_tail() {
-        let r = CommandRecord { command: "make".into(), exit: 2, output: b"line\nboom\n".to_vec() };
+        let r = CommandRecord { command: "make".into(), exit: 2, output: b"line\nboom\n".to_vec(), seq: 1 };
         let p = explain_prompt(Some(&r), "", None);
         assert!(p.contains("$ make\nline\nboom") && p.contains("exit code 2"));
         assert_eq!(tail("a\nb\nc", 2, 100), "b\nc");
