@@ -166,7 +166,7 @@ pub struct Profile {
     pub name: String,
     pub program: String,
     pub args: Vec<String>,
-    /// Folder that tabs opened from this profile start in ("~/" = home). Unset = the focused pane's.
+    /// Folder that tabs opened from this profile start in ("~/" = home). Unset = home.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<std::path::PathBuf>,
 }

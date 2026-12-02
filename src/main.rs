@@ -498,8 +498,11 @@ impl App {
         }
     }
 
+    /// New tabs start in the home folder; splits and Duplicate Tab keep the focused pane's.
     fn new_tab(&mut self) {
-        self.open_tab(None, None);
+        // The first tab passes None so it can take the shell prespawned at launch (also home).
+        let home = if self.tabs.is_empty() { None } else { dirs::home_dir() };
+        self.open_tab(None, home);
     }
 
     fn open_tab(&mut self, command: Option<&str>, cwd: Option<PathBuf>) {
@@ -1563,7 +1566,7 @@ impl App {
                         Ok(rest) => dirs::home_dir().map_or(p.clone(), |h| h.join(rest)),
                         Err(_) => p,
                     };
-                    let cwd = profile.as_ref().and_then(|p| p.cwd.clone()).map(home);
+                    let cwd = profile.as_ref().and_then(|p| p.cwd.clone()).map(home).or_else(dirs::home_dir);
                     self.open_tab_with(None, cwd, profile.map(|p| p.shell()));
                     return self.mark_dirty();
                 } else if let Some(name) = id.strip_prefix("default-profile:") {

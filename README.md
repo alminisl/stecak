@@ -166,7 +166,8 @@ file and opens it. See [`config.example.yaml`](config.example.yaml).
 Alt+Shift+arrows (Cmd+Ctrl+arrows on macOS) resize splits, like Windows Terminal. F11 toggles
 fullscreen on Windows and Linux.
 
-Tabs: double-click one to rename it, drag to reorder, and pick a color with **Tab color: …** in
+Tabs: new tabs open in your home folder (splits and **Duplicate Tab** keep the current folder).
+Double-click a tab to rename it, drag to reorder, and pick a color with **Tab color: …** in
 the command palette. Names and colors come back with the session. **New tab: …** in the palette
 opens any detected shell (so does **▾** next to **+**); **Default profile: …** makes it the default.
 Right-click a tab to rename, duplicate, color or close it.
