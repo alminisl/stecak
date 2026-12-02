@@ -70,8 +70,10 @@ pub struct FontConfig {
 pub struct WindowConfig {
     /// 0.0 (fully transparent) .. 1.0 (opaque) for the terminal background.
     pub opacity: f32,
-    /// Native background blur (macOS vibrancy / Windows acrylic). Read at startup.
+    /// Native background blur (macOS vibrancy / Windows acrylic).
     pub blur: bool,
+    /// Blur strength in points (macOS; Windows acrylic has a single strength).
+    pub blur_radius: u32,
     pub padding: f32,
     pub columns: u16,
     pub rows: u16,
@@ -297,6 +299,7 @@ impl Default for WindowConfig {
         Self {
             opacity: 0.85,
             blur: true,
+            blur_radius: 20,
             padding: 8.0,
             columns: 100,
             rows: 30,

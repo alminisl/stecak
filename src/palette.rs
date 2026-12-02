@@ -2,7 +2,6 @@
 //! Entries carry the same ids as the menu bar, so picking one runs the same code path.
 
 use crate::config::Profile;
-use crate::theme::PRESETS;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -58,6 +57,8 @@ const ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("Bosančica mode", "⌘⇧B", "Ctrl+Shift+B", "bosancica"),
     ("Settings", "⌘,", "Ctrl+Shift+,", "settings"),
     ("Open config file", "", "", "open-config"),
+    ("Theme editor", "", "", "theme-editor"),
+    ("Open themes folder (.itermcolors, .yaml)", "", "", "themes-folder"),
     ("Keyboard shortcuts", "⌘/", "Ctrl+Shift+/", "shortcuts"),
     ("Check for updates", "", "", "check-updates"),
     ("Memory: open claude-mem viewer", "", "", "mem-viewer"),
@@ -66,7 +67,8 @@ const ACTIONS: &[(&str, &str, &str, &str)] = &[
 
 impl Palette {
     /// `fonts`: installed monospace families. `profiles`: shells a tab can start with.
-    pub fn open(&mut self, fonts: &[String], profiles: &[Profile]) {
+    /// `themes`: built-in and user theme names.
+    pub fn open(&mut self, fonts: &[String], profiles: &[Profile], themes: &[String]) {
         let mac = cfg!(target_os = "macos");
         let mut all: Vec<Entry> = ACTIONS
             .iter()
@@ -77,7 +79,7 @@ impl Palette {
         all.push(Entry { label: "Tab color: None".into(), keys: "", id: "tab-color:none".into() });
         all.extend(profiles.iter().map(|p| Entry { label: format!("New tab: {}", p.name), keys: "", id: format!("profile:{}", p.name) }));
         all.extend(profiles.iter().map(|p| Entry { label: format!("Default profile: {}", p.name), keys: "", id: format!("default-profile:{}", p.name) }));
-        all.extend(PRESETS.iter().enumerate().map(|(i, p)| Entry { label: format!("Theme: {}", p.name), keys: "", id: format!("theme:{i}") }));
+        all.extend(themes.iter().map(|t| Entry { label: format!("Theme: {t}"), keys: "", id: format!("theme:{t}") }));
         all.extend(fonts.iter().map(|f| Entry { label: format!("Font: {f}"), keys: "", id: format!("font:{f}") }));
         *self = Palette { open: true, all, ..Default::default() };
     }
@@ -149,7 +151,7 @@ mod tests {
     #[test]
     fn fuzzy_ranking() {
         let mut p = Palette::default();
-        p.open(&["JetBrains Mono".into()], &[Profile { name: "Ubuntu".into(), ..Default::default() }]);
+        p.open(&["JetBrains Mono".into()], &[Profile { name: "Ubuntu".into(), ..Default::default() }], &["Dracula".into()]);
         p.query = "ask".into();
         assert_eq!(p.visible()[0].id, "ask-ai");
         p.query = "font jet".into();

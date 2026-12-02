@@ -1,6 +1,6 @@
 [package]
 name = "stecak"
-version = "0.2.28"
+version = "0.2.29"
 edition = "2024"
 description = "A fast, lightweight GPU terminal emulator"
 license = "MIT"

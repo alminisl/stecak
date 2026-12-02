@@ -8,7 +8,8 @@ font:
 
 window:
   opacity: 0.85        # 0.0 – 1.0
-  blur: true           # applied at startup
+  blur: true
+  blur_radius: 20      # blur strength in points (macOS)
   padding: 8
   columns: 100
   rows: 30
@@ -61,6 +62,8 @@ bosancica:             # Cmd+Shift+B: draw text in the medieval Bosnian script
   size: 1.15
   weight: 0.4
 
+# Or pick a theme: built-ins, plus every .itermcolors (iTerm2) or .yaml file in a `themes`
+# folder next to this file. Edit and save themes in-app: palette → "Theme editor".
 colors:
   foreground: "#cdd6f4"
   background: "#1e1e2e"

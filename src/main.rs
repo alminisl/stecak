@@ -49,6 +49,7 @@ mod shell;
 mod sixel;
 mod text;
 mod theme;
+mod theme_editor;
 mod update;
 mod welcome;
 
@@ -224,6 +225,7 @@ struct App {
     search: Search,
     search_gen: u64,
     settings: Settings,
+    editor: theme_editor::Editor,
     sessions: browser::Browser,
     /// Where the browser's rows were last drawn: (panel rect, first row y, row height, first index).
     sessions_layout: Option<(Rect, f32, f32, usize)>,
@@ -346,6 +348,7 @@ impl App {
             search: Search::default(),
             search_gen: 0,
             settings: Settings::default(),
+            editor: Default::default(),
             sessions: browser::Browser::default(),
             sessions_layout: None,
             palette: palette::Palette::default(),
@@ -598,6 +601,7 @@ impl App {
         }
         let font_changed = new.font != self.config.font || new.bosancica.font != self.config.bosancica.font;
         let image_changed = new.background_image.path != self.config.background_image.path || new.background_image.fit != self.config.background_image.fit;
+        let blur_changed = (new.window.blur, new.window.blur_radius) != (self.config.window.blur, self.config.window.blur_radius);
         self.config = new;
         self.theme = Theme::from_config(&self.config);
         self.theme_gen += 1;
@@ -608,7 +612,99 @@ impl App {
         if image_changed {
             self.load_background();
         }
+        if blur_changed {
+            let radius = if self.config.window.blur { self.config.window.blur_radius as i32 } else { 0 };
+            if let Some(w) = &self.window {
+                apply_blur(w, radius, theme::luma(self.theme.bg) < 0.5);
+            }
+        }
         self.resize_all();
+    }
+
+    fn themes_dir(&self) -> PathBuf {
+        self.config_dir().join("themes")
+    }
+
+    fn open_theme_editor(&mut self) {
+        self.settings.open = false;
+        self.palette.open = false;
+        let dir = self.themes_dir();
+        self.editor.open(&self.config, theme::all(&dir), browser::tilde(&dir));
+        self.mark_dirty();
+    }
+
+    fn open_themes_folder(&self) {
+        let dir = self.themes_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::error!("could not create {}: {e}", dir.display());
+        }
+        mouse::open_url(&dir.display().to_string());
+    }
+
+    fn editor_outcome(&mut self, outcome: theme_editor::Outcome) {
+        use theme_editor::Outcome as O;
+        match outcome {
+            O::None => {}
+            O::Preview(cfg) => self.apply_config(cfg),
+            O::Apply(cfg) => {
+                self.editor.open = false;
+                self.apply_and_save(cfg);
+            }
+            O::Cancel(cfg) => {
+                self.editor.open = false;
+                self.apply_config(cfg);
+            }
+            O::Save(cfg, name) => match theme::save(&self.themes_dir(), &name, &cfg.colors) {
+                Ok(path) => {
+                    log::info!("saved theme {}", path.display());
+                    self.editor.open = false;
+                    self.apply_and_save(cfg);
+                }
+                Err(e) => self.editor.status = format!("Could not save the theme: {e}"),
+            },
+        }
+        self.mark_dirty();
+    }
+
+    fn editor_key(&mut self, event: &KeyEvent) -> bool {
+        use settings::Key as K;
+        let key = match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => K::Up,
+            Key::Named(NamedKey::ArrowDown) => K::Down,
+            Key::Named(NamedKey::ArrowLeft) => K::Left,
+            Key::Named(NamedKey::ArrowRight) => K::Right,
+            Key::Named(NamedKey::Enter) => K::Enter,
+            Key::Named(NamedKey::Escape) => K::Escape,
+            Key::Named(NamedKey::Backspace) => K::Backspace,
+            Key::Named(NamedKey::Tab) => K::Tab,
+            _ => match &event.text {
+                Some(t) if !t.chars().any(char::is_control) => K::Text(t.as_str()),
+                _ => return true, // modal: swallow other keys
+            },
+        };
+        let outcome = self.editor.key(key, &self.config);
+        self.editor_outcome(outcome);
+        self.mark_dirty();
+        true
+    }
+
+    /// Copy a dropped theme file into the themes folder and switch to it.
+    fn import_theme(&mut self, path: &std::path::Path) {
+        let Some((name, colors)) = theme::load_file(path) else {
+            log::warn!("not a theme: {}", path.display());
+            return;
+        };
+        let dir = self.themes_dir();
+        let copied = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(path, dir.join(path.file_name().unwrap_or_default())));
+        if let Err(e) = copied {
+            log::error!("could not import theme {name}: {e}");
+        }
+        let mut cfg = self.config.clone();
+        cfg.colors = colors;
+        self.apply_and_save(cfg);
+        if self.editor.open {
+            self.open_theme_editor();
+        }
     }
 
     /// Apply a config change made in the app (settings page / font zoom) and persist it.
@@ -1011,7 +1107,8 @@ impl App {
 
     fn open_palette(&mut self) {
         let fonts = self.r().monospace_families().to_vec();
-        self.palette.open(&fonts, &profiles::all(&self.config));
+        let themes: Vec<String> = theme::all(&self.themes_dir()).into_iter().map(|(n, _)| n).collect();
+        self.palette.open(&fonts, &profiles::all(&self.config), &themes);
         self.mark_dirty();
     }
 
@@ -1188,7 +1285,8 @@ impl App {
                 self.mark_dirty();
             }
             Action::OpenSettings => {
-                self.settings.toggle();
+                let dir = self.themes_dir();
+                self.settings.toggle(&dir);
                 self.mark_dirty();
             }
             Action::Copy => self.copy(),
@@ -1308,6 +1406,8 @@ impl App {
         let action = match id {
             "check-updates" => return update::check_async(self.proxy.clone(), true),
             "open-config" => return self.open_config_file(),
+            "theme-editor" => return self.open_theme_editor(),
+            "themes-folder" => return self.open_themes_folder(),
             "mem-viewer" => return mouse::open_url(&mem::url()),
             "setup-tools" => return self.install_tools(&setup::missing()),
             "website" => return mouse::open_url("https://alminisl.github.io/stecak/"),
@@ -1363,8 +1463,11 @@ impl App {
                     return self.mark_dirty();
                 }
                 let mut cfg = self.config.clone();
-                if let Some(preset) = id.strip_prefix("theme:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| theme::PRESETS.get(i)) {
-                    preset.apply(&mut cfg.colors);
+                if let Some(name) = id.strip_prefix("theme:") {
+                    match theme::all(&self.themes_dir()).into_iter().find(|(n, _)| n == name) {
+                        Some((_, colors)) => cfg.colors = colors,
+                        None => return,
+                    }
                 } else if let Some(family) = id.strip_prefix("font:") {
                     cfg.font.family.retain(|f| f != family);
                     cfg.font.family.insert(0, family.to_string());
@@ -1598,6 +1701,7 @@ impl App {
         match self.settings.handle(key, &self.config) {
             settings::Outcome::Changed(cfg) => self.apply_and_save(cfg),
             settings::Outcome::OpenFile => self.open_config_file(),
+            settings::Outcome::ThemeEditor => self.open_theme_editor(),
             settings::Outcome::Shortcuts => {
                 self.settings.open = false;
                 self.help_open = true;
@@ -1669,6 +1773,7 @@ impl App {
                 self.open_palette();
                 self.palette.query = arg.to_string();
             }
+            "theme-editor" => self.open_theme_editor(),
             "ask" => {
                 self.open_ask();
                 self.ask.query = arg.to_string();
@@ -1845,6 +1950,14 @@ impl App {
 
     fn on_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         let (x, y) = self.mouse;
+        // The theme editor is modal: it takes every click while open.
+        if self.editor.open {
+            if button == MouseButton::Left {
+                let outcome = self.editor.press(x, y, &self.config);
+                self.editor_outcome(outcome);
+            }
+            return self.mark_dirty();
+        }
         // Clicking anywhere ends a tab rename without keeping it.
         if self.renaming.take().is_some() {
             self.mark_dirty();
@@ -1982,6 +2095,9 @@ impl App {
     }
 
     fn on_release(&mut self, button: MouseButton) {
+        if self.editor.dragging() {
+            return self.editor.release();
+        }
         match self.drag.take() {
             Some(Drag::Report(id)) => {
                 if let Some((_, col, row, _)) = self.hit() {
@@ -2026,6 +2142,11 @@ impl App {
     }
 
     fn on_motion(&mut self) {
+        if self.editor.dragging() {
+            let (x, y) = self.mouse;
+            let outcome = self.editor.motion(x, y, &self.config);
+            return self.editor_outcome(outcome);
+        }
         self.update_hover();
         // Redraw only when the hovered tab changes (it shows a close ×).
         let (x, y) = self.mouse;
@@ -2141,7 +2262,8 @@ impl App {
         }
         if x >= win_w - plus_w {
             // ⚙ at the far right: settings (where the config file and shortcuts are).
-            self.settings.toggle();
+            let dir = self.themes_dir();
+            self.settings.toggle(&dir);
             self.mark_dirty();
             return;
         }
@@ -2500,6 +2622,9 @@ impl App {
                 self.settings.fonts = r.monospace_families().to_vec();
             }
             draw_settings(r, theme, &self.settings, config);
+        }
+        if self.editor.open {
+            self.editor.draw(r, theme, config);
         }
 
         let t1 = Instant::now();
@@ -3298,7 +3423,7 @@ impl ApplicationHandler<UserEvent> for App {
         menu::forward_events(self.proxy.clone());
 
         if self.config.window.blur {
-            apply_blur(&window, 20, theme::luma(self.theme.bg) < 0.5);
+            apply_blur(&window, self.config.window.blur_radius as i32, theme::luma(self.theme.bg) < 0.5);
         }
 
         // Start the first tab's shell now, in parallel with GPU setup. Not when a saved
@@ -3578,6 +3703,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.ask.open && !app_mod && self.ask_key(&event) {
                     return;
                 }
+                if self.editor.open && !app_mod && self.editor_key(&event) {
+                    return;
+                }
                 if self.settings.open && !app_mod && self.settings_key(&event) {
                     return;
                 }
@@ -3617,8 +3745,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Ime(_) => {}
             WindowEvent::DroppedFile(path) => {
-                let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "webp"].contains(&e.to_ascii_lowercase().as_str()));
-                if self.settings.open && is_image {
+                let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+                let is_image = ["png", "jpg", "jpeg", "webp"].contains(&ext.as_str());
+                if ext == "itermcolors" || (self.editor.open && ["yaml", "yml"].contains(&ext.as_str())) {
+                    self.import_theme(&path);
+                } else if self.settings.open && is_image {
                     let mut cfg = self.config.clone();
                     cfg.background_image.path = path.display().to_string();
                     self.apply_and_save(cfg);
@@ -3677,7 +3808,12 @@ fn apply_blur(window: &Window, radius: i32, dark: bool) {
     }
     #[cfg(target_os = "windows")]
     {
-        use window_vibrancy::{apply_acrylic, apply_blur as win_blur};
+        use window_vibrancy::{apply_acrylic, apply_blur as win_blur, clear_acrylic, clear_blur};
+        if radius == 0 {
+            let _ = clear_acrylic(window);
+            let _ = clear_blur(window);
+            return;
+        }
         use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
         use windows_sys::Win32::UI::Controls::MARGINS;
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

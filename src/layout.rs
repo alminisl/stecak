@@ -2,7 +2,7 @@
 
 use crate::pane::PaneId;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,

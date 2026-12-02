@@ -1,12 +1,13 @@
 //! In-app settings page (Cmd+,). Drawn with the terminal's own renderer, so it costs
 //! no extra UI toolkit, and every change is applied live and written back to the config.
 
-use crate::config::Config;
-use crate::theme::PRESETS;
+use crate::config::{ColorConfig, Config};
+use crate::theme;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Item {
     Theme,
+    ThemeEditor,
     Font,
     FontSize,
     LineHeight,
@@ -33,6 +34,7 @@ pub enum Item {
 
 pub const ITEMS: &[Item] = &[
     Item::Theme,
+    Item::ThemeEditor,
     Item::Font,
     Item::FontSize,
     Item::LineHeight,
@@ -69,6 +71,8 @@ pub struct Settings {
     pub bosancica_font_ok: bool,
     /// Installed monospace families the Font row cycles through.
     pub fonts: Vec<String>,
+    /// Built-in and user themes the Theme row cycles through (read when the page opens).
+    pub themes: Vec<(String, ColorConfig)>,
 }
 
 pub enum Outcome {
@@ -76,6 +80,7 @@ pub enum Outcome {
     Changed(Config),
     OpenFile,
     Shortcuts,
+    ThemeEditor,
 }
 
 fn on_off(b: bool) -> String {
@@ -86,13 +91,14 @@ impl Item {
     pub fn label(self) -> &'static str {
         match self {
             Item::Theme => "Theme",
+            Item::ThemeEditor => "  Customize theme…",
             Item::Font => "Font",
             Item::FontSize => "Font size",
             Item::LineHeight => "Line height",
             Item::Ligatures => "Ligatures",
             Item::Bosancica => "Bosančica mode (⌘⇧B)",
             Item::Opacity => "Window opacity",
-            Item::Blur => "Background blur (restart)",
+            Item::Blur => "Background blur",
             Item::Padding => "Padding",
             Item::ImagePath => "Background image",
             Item::ImageOpacity => "  Image opacity",
@@ -113,7 +119,8 @@ impl Item {
 
     pub fn value(self, c: &Config) -> String {
         match self {
-            Item::Theme => PRESETS.iter().find(|p| p.matches(&c.colors)).map_or("Custom".into(), |p| p.name.into()),
+            Item::Theme => "Custom".into(),
+            Item::ThemeEditor => "colors, opacity, blur".into(),
             Item::Font => c.font.family.first().cloned().unwrap_or_default(),
             Item::FontSize => format!("{:.0}", c.font.size),
             Item::LineHeight => format!("{:.2}", c.font.line_height),
@@ -145,11 +152,6 @@ impl Item {
     fn adjust(self, c: &mut Config, dir: i32) -> bool {
         let d = dir as f32;
         match self {
-            Item::Theme => {
-                let cur = PRESETS.iter().position(|p| p.matches(&c.colors)).map_or(-1, |i| i as i32);
-                let next = (cur + dir).rem_euclid(PRESETS.len() as i32) as usize;
-                PRESETS[next].apply(&mut c.colors);
-            }
             Item::FontSize => c.font.size = (c.font.size + d).clamp(6.0, 72.0),
             Item::LineHeight => c.font.line_height = ((c.font.line_height + 0.05 * d) * 100.0).round() / 100.0,
             Item::Ligatures => c.font.ligatures = !c.font.ligatures,
@@ -172,8 +174,8 @@ impl Item {
             Item::AgentNotifications => c.agent.notifications = !c.agent.notifications,
             Item::ContextBar => c.agent.context_bar = !c.agent.context_bar,
             Item::CheckUpdates => c.check_for_updates = !c.check_for_updates,
-            // Needs the installed font list: see Settings::cycle_font.
-            Item::Font | Item::OpenFile | Item::Shortcuts => return false,
+            // Need the font / theme lists: see Settings::cycle_font and cycle_theme.
+            Item::Theme | Item::Font | Item::ThemeEditor | Item::OpenFile | Item::Shortcuts => return false,
         }
         true
     }
@@ -187,6 +189,7 @@ pub enum Key<'a> {
     Enter,
     Escape,
     Backspace,
+    Tab,
     Text(&'a str),
 }
 
@@ -209,9 +212,22 @@ impl Settings {
         true
     }
 
-    pub fn toggle(&mut self) {
+    fn cycle_theme(&self, c: &mut Config, dir: i32) -> bool {
+        if self.themes.is_empty() {
+            return false;
+        }
+        let cur = self.themes.iter().position(|(n, _)| Some(n.as_str()) == theme::name_of(&self.themes, &c.colors)).map_or(-1, |i| i as i32);
+        c.colors = self.themes[(cur + dir).rem_euclid(self.themes.len() as i32) as usize].1.clone();
+        true
+    }
+
+    /// `themes_dir`: the user's theme folder, re-read on each open.
+    pub fn toggle(&mut self, themes_dir: &std::path::Path) {
         self.open = !self.open;
         self.editing = None;
+        if self.open {
+            self.themes = theme::all(themes_dir);
+        }
     }
 
     pub fn handle(&mut self, key: Key, cfg: &Config) -> Outcome {
@@ -243,12 +259,14 @@ impl Settings {
                 self.selected = (self.selected + 1) % ITEMS.len();
                 false
             }
+            Key::Left | Key::Right | Key::Enter if item == Item::Theme => self.cycle_theme(&mut c, if matches!(key, Key::Left) { -1 } else { 1 }),
             Key::Left | Key::Right | Key::Enter if item == Item::Font => self.cycle_font(&mut c, if matches!(key, Key::Left) { -1 } else { 1 }),
             Key::Left => item.adjust(&mut c, -1),
             Key::Right => item.adjust(&mut c, 1),
             Key::Enter => match item {
                 Item::OpenFile => return Outcome::OpenFile,
                 Item::Shortcuts => return Outcome::Shortcuts,
+                Item::ThemeEditor => return Outcome::ThemeEditor,
                 Item::ImagePath => {
                     self.editing = Some(cfg.background_image.path.clone());
                     false
@@ -273,6 +291,7 @@ impl Settings {
         ITEMS.iter().enumerate().map(move |(i, item)| {
             let value = match (&self.editing, item) {
                 (Some(buf), Item::ImagePath) => format!("{buf}▏"),
+                (_, Item::Theme) => theme::name_of(&self.themes, &cfg.colors).unwrap_or("Custom").to_string(),
                 (_, Item::Font) => self.current_font(cfg).map_or_else(|| item.value(cfg), |i| self.fonts[i].clone()),
                 (_, Item::Bosancica) if !self.bosancica_font_ok => format!("{} — font \"{}\" not found", item.value(cfg), cfg.bosancica.font),
                 _ => item.value(cfg),
@@ -289,14 +308,15 @@ mod tests {
     #[test]
     fn adjust_and_theme_cycle() {
         let cfg = Config::default();
-        let mut s = Settings { open: true, ..Default::default() };
+        let mut s = Settings { open: true, themes: theme::all(std::path::Path::new("")), ..Default::default() };
         // Theme: default colors are the first preset; Right moves to the second.
         match s.handle(Key::Right, &cfg) {
-            Outcome::Changed(c) => assert!(PRESETS[1].matches(&c.colors)),
+            Outcome::Changed(c) => assert_eq!(theme::name_of(&s.themes, &c.colors), Some(theme::PRESETS[1].name)),
             _ => panic!("theme should change"),
         }
         // Font: cycles installed families, keeping the old ones as fallback.
         s.fonts = vec!["Fira Code".into(), "JetBrains Mono".into(), "Menlo".into()];
+        s.handle(Key::Down, &cfg);
         s.handle(Key::Down, &cfg);
         match s.handle(Key::Right, &cfg) {
             Outcome::Changed(c) => assert_eq!(c.font.family[..2], ["Menlo".to_string(), "JetBrains Mono".to_string()]),

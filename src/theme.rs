@@ -1,4 +1,7 @@
-//! Color resolution for terminal cells, plus built-in theme presets.
+//! Color resolution for terminal cells, built-in theme presets, and user themes from
+//! `<config dir>/themes`: iTerm2 `.itermcolors` files, or `.yaml` files with the `colors:` fields.
+
+use std::path::{Path, PathBuf};
 
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
@@ -180,18 +183,120 @@ pub const PRESETS: &[Preset] = &[
 ];
 
 impl Preset {
-    pub fn apply(&self, c: &mut ColorConfig) {
+    pub fn colors(&self) -> ColorConfig {
         let s = |i: usize| self.colors[i].to_string();
-        c.foreground = s(0);
-        c.background = s(1);
-        c.cursor = s(2);
-        c.tab_bar = s(3);
-        c.tab_active = s(4);
-        c.selection = s(5);
-        c.palette = (6..22).map(s).collect();
+        ColorConfig {
+            foreground: s(0),
+            background: s(1),
+            cursor: s(2),
+            tab_bar: s(3),
+            tab_active: s(4),
+            selection: s(5),
+            palette: (6..22).map(s).collect(),
+            ..ColorConfig::default()
+        }
     }
+}
 
-    pub fn matches(&self, c: &ColorConfig) -> bool {
-        c.background.eq_ignore_ascii_case(self.colors[1]) && c.foreground.eq_ignore_ascii_case(self.colors[0])
+/// Every theme by name: the built-in presets, then the user's themes sorted by name.
+/// Read from disk on each call, so files dropped into the folder show up without a restart.
+pub fn all(dir: &Path) -> Vec<(String, ColorConfig)> {
+    let mut user: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| load_file(&e.path())).collect();
+    user.sort_by_key(|(name, _)| name.to_lowercase());
+    PRESETS.iter().map(|p| (p.name.to_string(), p.colors())).chain(user).collect()
+}
+
+/// A theme file, named after the file. None for other files or unreadable themes.
+pub fn load_file(path: &Path) -> Option<(String, ColorConfig)> {
+    let name = path.file_stem()?.to_str()?.to_string();
+    let text = std::fs::read_to_string(path).ok()?;
+    let colors = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "itermcolors" => parse_itermcolors(&text),
+        "yaml" | "yml" => serde_yaml::from_str(&text).map_err(|e| log::warn!("theme {}: {e}", path.display())).ok(),
+        _ => None,
+    }?;
+    Some((name, colors))
+}
+
+/// Name of the theme `c` uses, if it is one of `themes`.
+pub fn name_of<'a>(themes: &'a [(String, ColorConfig)], c: &ColorConfig) -> Option<&'a str> {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    themes
+        .iter()
+        .find(|(_, t)| same(&t.background, &c.background) && same(&t.foreground, &c.foreground) && t.palette.len() == c.palette.len() && t.palette.iter().zip(&c.palette).all(|(a, b)| same(a, b)))
+        .map(|(n, _)| n.as_str())
+}
+
+/// Write `colors` as `<dir>/<name>.yaml`. The name is reduced to safe file-name characters.
+pub fn save(dir: &Path, name: &str, colors: &ColorConfig) -> std::io::Result<PathBuf> {
+    let file: String = name.trim().chars().filter(|c| c.is_alphanumeric() || " -_.".contains(*c)).collect();
+    let file = file.trim_matches(['.', ' ']);
+    if file.is_empty() {
+        return Err(std::io::Error::other("the theme needs a name"));
     }
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{file}.yaml"));
+    std::fs::write(&path, serde_yaml::to_string(colors).map_err(std::io::Error::other)?)?;
+    Ok(path)
+}
+
+pub fn to_hex(c: [f32; 3]) -> String {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", b(c[0]), b(c[1]), b(c[2]))
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// An iTerm2 color preset (an XML plist of `<key>Ansi 0 Color</key><dict>…components…</dict>`).
+/// shortcut: component values are taken as sRGB even when the file says P3 or calibrated;
+/// convert color spaces if imported themes look off.
+pub fn parse_itermcolors(text: &str) -> Option<ColorConfig> {
+    let mut c = ColorConfig::default();
+    let (mut fg, mut bg) = (None, None);
+    let mut rest = text;
+    while let Some(i) = rest.find("<key>") {
+        rest = &rest[i + 5..];
+        let end = rest.find("</key>")?;
+        let name = &rest[..end];
+        let after = rest[end + 6..].trim_start();
+        let Some(body) = after.strip_prefix("<dict>") else {
+            rest = after;
+            continue;
+        };
+        let close = body.find("</dict>").unwrap_or(body.len());
+        rest = &body[close..];
+        let Some(rgb) = iterm_color(&body[..close]) else { continue };
+        let hex = to_hex(rgb);
+        match name {
+            "Foreground Color" => fg = Some(rgb),
+            "Background Color" => bg = Some(rgb),
+            "Cursor Color" => c.cursor = hex,
+            "Selection Color" => c.selection = hex,
+            _ => {
+                if let Some(n) = name.strip_prefix("Ansi ").and_then(|n| n.strip_suffix(" Color")).and_then(|n| n.parse::<usize>().ok()).filter(|n| *n < 16) {
+                    c.palette[n] = hex;
+                }
+            }
+        }
+    }
+    let (fg, bg) = (fg?, bg?);
+    c.foreground = to_hex(fg);
+    c.background = to_hex(bg);
+    // iTerm presets have no tab colors: derive them from the background.
+    c.tab_bar = to_hex(mix(bg, [0.0; 3], 0.25));
+    c.tab_active = to_hex(mix(bg, fg, 0.12));
+    Some(c)
+}
+
+/// Red/Green/Blue components (0..1, `<real>` or `<integer>`) of one plist color dict.
+fn iterm_color(dict: &str) -> Option<[f32; 3]> {
+    let comp = |name: &str| -> Option<f32> {
+        let rest = &dict[dict.find(&format!("<key>{name} Component</key>"))?..];
+        let rest = &rest[rest.find("</key>")? + 6..];
+        let value = rest.trim_start().split_once('>')?.1;
+        value[..value.find('<')?].trim().parse().ok()
+    };
+    Some([comp("Red")?, comp("Green")?, comp("Blue")?])
 }

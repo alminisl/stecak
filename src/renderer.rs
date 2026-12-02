@@ -21,6 +21,17 @@ const KIND_MASK: u32 = 1;
 const KIND_COLOR: u32 = 2;
 const KIND_IMAGE: u32 = 3;
 const KIND_SIXEL: u32 = 4;
+
+/// UI shapes drawn by the shader, all with rounded, anti-aliased corners.
+#[derive(Clone, Copy)]
+pub enum Shape {
+    /// Solid fill (a soft shadow when `soft` > 1).
+    Fill = 5,
+    /// Saturation (left→right) by brightness (top→bottom) for the hue in `color`.
+    SatVal = 6,
+    /// The hue spectrum, left to right.
+    Hue = 7,
+}
 // RGBA atlas for sixel images (16 MB), created when the first image is shown.
 const SIXEL_ATLAS: u32 = crate::sixel::MAX_SIDE;
 
@@ -537,6 +548,15 @@ impl Renderer {
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.instances.push(Instance { pos: [x, y], size: [w, h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: KIND_RECT, _pad: [0; 3] });
+    }
+
+    /// A UI shape with corner `radius`; `soft` > 1 fades the edge inward over that many pixels.
+    pub fn shape(&mut self, kind: Shape, x: f32, y: f32, w: f32, h: f32, radius: f32, soft: f32, color: [f32; 4]) {
+        self.instances.push(Instance { pos: [x, y], size: [w, h], uv_pos: [0.0; 2], uv_size: [radius, soft], color, kind: kind as u32, _pad: [0; 3] });
+    }
+
+    pub fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [f32; 4]) {
+        self.shape(Shape::Fill, x, y, w, h, radius, 0.0, color);
     }
 
     /// Background image quad; `uv` is the normalized source rect.
