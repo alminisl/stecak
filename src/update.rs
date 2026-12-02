@@ -3,7 +3,9 @@
 //! macOS: downloads the release DMG with curl (so it carries no quarantine flag), verifies its
 //! SHA-256 against the digest GitHub publishes for the asset, and swaps the app bundle.
 //! Windows: downloads and verifies the setup exe the same way; "Restart" runs it silently, and
-//! it upgrades the installed copy and starts it again. Elsewhere, "Download" opens the page.
+//! it upgrades the installed copy and starts it again.
+//! Linux (x86_64): downloads and verifies the release tarball the same way and replaces the
+//! running binary in place (rename over it). Elsewhere, "Download" opens the page.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,6 +52,7 @@ pub fn check_async(proxy: EventLoopProxy<UserEvent>, manual: bool) {
         let suffix = match (cfg!(windows), cfg!(target_arch = "aarch64")) {
             (true, true) => "-windows-arm64-setup.exe",
             (true, false) => "-windows-x64-setup.exe",
+            _ if cfg!(target_os = "linux") => "-linux-x86_64.tar.gz",
             _ => ".dmg",
         };
         let installer = v["assets"].as_array().into_iter().flatten().find_map(|a| {
@@ -83,6 +86,11 @@ pub fn can_install(release: &Release) -> bool {
         // or development copy keeps "Download".
         let managed = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").is_file()));
         return release.installer.is_some() && managed == Some(true);
+    }
+    if cfg!(target_os = "linux") {
+        // The only Linux asset is x86_64; the binary's folder must be ours to write.
+        let dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
+        return cfg!(target_arch = "x86_64") && release.installer.is_some() && dir.is_some_and(|d| writable(&d));
     }
     cfg!(target_os = "macos")
         && release.installer.is_some()
@@ -139,7 +147,41 @@ fn certutil_digest(out: &str) -> String {
     out.lines().map(|l| l.replace(' ', "")).find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_default()
 }
 
-#[cfg(not(windows))]
+/// Linux: download and verify the tarball, then rename its binary over the running one (the
+/// running process keeps the old inode). Returns the binary's path for `relaunch`.
+#[cfg(target_os = "linux")]
+fn install(release: &Release) -> Result<PathBuf, String> {
+    let (url, sha) = release.installer.as_ref().ok_or("release has no Linux build")?;
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| e.to_string())?;
+    let work = std::env::temp_dir().join(format!("stecak-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let result = install_linux(url, sha, &exe, &work);
+    let _ = std::fs::remove_dir_all(&work);
+    result.map(|_| exe)
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux(url: &str, sha: &str, exe: &Path, work: &Path) -> Result<(), String> {
+    let tar = work.join("update.tar.gz");
+    run(Command::new("curl").args(["-fsSL", "--max-time", "600", "-o"]).arg(&tar).arg(url))?;
+    // Trust boundary: install nothing unless the bytes are exactly the published release.
+    if !verify_digest(&run(Command::new("sha256sum").arg(&tar))?, sha) {
+        return Err("downloaded file doesn't match the release checksum".into());
+    }
+    run(Command::new("tar").arg("-xzf").arg(&tar).arg("-C").arg(work))?;
+    // Copy next to the binary first (same filesystem), so the final rename is atomic.
+    let new = exe.with_extension("new");
+    std::fs::copy(work.join("stecak/stecak"), &new).map_err(|e| format!("no binary in the update: {e}"))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    std::fs::rename(&new, exe).map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        format!("can't replace {}: {e}", exe.display())
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn install(release: &Release) -> Result<PathBuf, String> {
     let (url, sha) = release.installer.as_ref().ok_or("release has no DMG")?;
     let app = running_bundle().ok_or("not running from an app bundle")?;
@@ -151,7 +193,7 @@ fn install(release: &Release) -> Result<PathBuf, String> {
     result.map(|_| app)
 }
 
-#[cfg_attr(windows, allow(dead_code))] // macOS install path
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))] // macOS install path
 fn install_from(url: &str, sha: &str, app: &Path, work: &Path) -> Result<(), String> {
     let dmg = work.join("update.dmg");
     run(Command::new("curl").args(["-fsSL", "--max-time", "600", "-o"]).arg(&dmg).arg(url))?;
@@ -176,7 +218,7 @@ fn verify_digest(shasum_output: &str, expected: &str) -> bool {
 
 /// Copy the .app from the mounted DMG next to the installed one (same volume, so the swap
 /// below is a pair of atomic renames).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
 fn copy_app(mount: &Path, app: &Path) -> Result<PathBuf, String> {
     let src = std::fs::read_dir(mount)
         .map_err(|e| e.to_string())?
@@ -190,7 +232,7 @@ fn copy_app(mount: &Path, app: &Path) -> Result<PathBuf, String> {
     Ok(new)
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
 fn swap(app: &Path, new: &Path) -> Result<(), String> {
     let old = app.with_extension("app.old");
     let _ = std::fs::remove_dir_all(&old);
@@ -204,8 +246,16 @@ fn swap(app: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Start the freshly installed binary; the caller exits right after.
+#[cfg(target_os = "linux")]
+pub fn relaunch(exe: &Path) {
+    if let Err(e) = Command::new(exe).spawn() {
+        log::error!("could not start the updated stecak: {e}");
+    }
+}
+
 /// Start the freshly installed app; the caller exits right after.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn relaunch(app: &Path) {
     let _ = Command::new("open").arg("-n").arg(app).spawn();
 }
@@ -252,6 +302,29 @@ mod tests {
         let spaced: Vec<&str> = (0..32).map(|i| &hex[i * 2..i * 2 + 2]).collect();
         assert_eq!(certutil_digest(&format!("header\n{}\nok\n", spaced.join(" "))), hex);
         assert_eq!(certutil_digest("CertUtil: error"), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_install_replaces_binary_only_when_verified() {
+        let dir = std::env::temp_dir().join(format!("stecak-linux-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg/stecak")).unwrap();
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::write(dir.join("pkg/stecak/stecak"), "new").unwrap();
+        let tar = dir.join("rel.tar.gz");
+        run(Command::new("tar").arg("-czf").arg(&tar).arg("-C").arg(dir.join("pkg")).arg("stecak")).unwrap();
+        let sha = run(Command::new("sha256sum").arg(&tar)).unwrap().split_whitespace().next().unwrap().to_string();
+        let (url, exe) = (format!("file://{}", tar.display()), dir.join("bin"));
+        std::fs::write(&exe, "old").unwrap();
+        // Wrong checksum: the old binary stays.
+        assert!(install_linux(&url, &"0".repeat(64), &exe, &dir.join("work")).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        install_linux(&url, &sha, &exe, &dir.join("work")).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
