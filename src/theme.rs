@@ -168,6 +168,15 @@ pub const PRESETS: &[Preset] = &[
             "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8",
         ],
     },
+    Preset {
+        // Tokyo Night's palette on a near-black that keeps its blue tint.
+        name: "Tokyo Night Midnight",
+        colors: [
+            "#c0caf5", "#0b0c12", "#c0caf5", "#07080c", "#1a1b26", "#283457", //
+            "#15161e", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6", //
+            "#414868", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
+        ],
+    },
 ];
 
 impl Preset {
