@@ -149,6 +149,22 @@ pub fn tail(text: &str, max_lines: usize, max_chars: usize) -> String {
 }
 
 /// What "Explain last error" sends to the agent.
+/// Added to Claude Code's system prompt (Codex: developer instructions) in agent panes, so you can ask it to set up shortcuts.
+pub fn keybindings_prompt(config_path: &Path, actions: &[&str]) -> String {
+    format!(
+        "You are running inside Stećak, a terminal app. If the user asks about its keyboard shortcuts or keybindings, \
+set them up under `keybindings:` in {} (YAML; create the file if missing; change only that section; Stećak reloads it on save). \
+Each entry maps a key combo to what it does, for example:\n\nkeybindings:\n  cmd+shift+h: split-right\n  ctrl+backspace: \"send:\\x17\"\n\n\
+Combo: any of cmd (the Windows key off macOS), ctrl, alt, shift joined with +, then one key: a letter, digit, symbol, or \
+backspace, enter, tab, escape, space, left, right, up, down, home, end, pageup, pagedown, f1-f12. \
+Value: an action id ({}), theme:<name>, font:<family>, or send:<text> to type text into the shell \
+(double-quoted YAML escapes like \\x15 work). User keybindings win over built-in shortcuts. \
+The user can also add one from the command palette with \"Add keybinding…\".",
+        config_path.display(),
+        actions.join(", ")
+    )
+}
+
 pub fn explain_prompt(record: Option<&CommandRecord>, screen: &str, cwd: Option<&Path>) -> String {
     let wd = cwd.map(|p| format!(" in {}", crate::browser::tilde(p))).unwrap_or_default();
     match record {

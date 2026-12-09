@@ -10,7 +10,7 @@ The name comes from the *stećci*, the medieval tombstones of Bosnia and Herzego
 - **Light:** ~33 MB per window at rest, and extra tabs and splits cost about 1 MB each.
 - GPU rendering (Metal, DX12, Vulkan), programming ligatures, color emoji, tabs and splits.
 - Sixel images (chafa, yazi, img2sixel…), shell profiles (PowerShell, cmd, WSL, Git Bash), and on Windows a "New window as Administrator".
-- Transparency and blur, an iTerm2-style background image, an in-app settings page, and a YAML/JSON config that reloads live.
+- Transparency and blur, an iTerm2-style background image, a Settings window with sliders, switches and a theme editor, and a YAML/JSON config that reloads live.
 
 > **Status: alpha.** It's a daily driver on macOS, and is now being used on Windows. Linux builds in CI but hasn't been used day to day yet.
 
@@ -160,8 +160,15 @@ file and opens it. See [`config.example.yaml`](config.example.yaml).
 | I / Shift+E / Shift+L | ask AI for a command / explain last error / send selection to agent (Ctrl+Shift+I / X / L elsewhere) |
 | Shift+P | command palette |
 | Shift+B | Bosančica mode on/off |
-| , | settings page (⚙ in the tab bar too) |
+| , | Settings window (⚙ in the tab bar too) |
 | / | keyboard shortcut legend |
+| Backspace | delete to the start of the line (sends Ctrl+U, like iTerm2 and Ghostty) |
+
+**Your own keybindings** go under `keybindings:` in the config: a key combo and any palette
+action (`cmd+shift+h: split-right`, `cmd+alt+d: "theme:Dracula"`) or `send:<text>` to type into
+the shell (`ctrl+backspace: "send:\x17"`). They win over the built-in ones. **Add keybinding…** in
+the palette records one for you, or ask the agent (⌘J): Claude Code and Codex started by Stećak
+are told how to set them up.
 
 Alt+Shift+arrows (Cmd+Ctrl+arrows on macOS) resize splits, like Windows Terminal. F11 toggles
 fullscreen on Windows and Linux.
@@ -217,12 +224,12 @@ The image is decoded on a worker thread and resized to the window, so a 4K wallp
 - **Fix it when a command fails:** after a command exits with an error, a chip at the bottom right of the pane offers **Explain** (same as ⌘⇧E) and **✦ Fix**, which asks `agent.ask_command` for a corrected command and types it at your prompt, never run. Typing anything puts the chip away. Also in the palette as "Fix last command with AI". Needs zsh shell integration.
 - **Secrets stay local:** whatever goes from the terminal to AI (Explain, Fix, Send selection) has API keys, tokens (GitHub, OpenAI/Anthropic, AWS, Slack, Stripe, JWTs…), `PASSWORD=`/`--password` values, `Bearer` tokens, passwords in URLs and private-key blocks replaced with `[REDACTED]` first. It's pattern-based, so a secret in an unknown format with no telltale name can still get through.
 - **Send selection to agent (⌘⇧L):** pastes the selected text (or, with nothing selected, the last command and its output) into the agent as context, so you can type your question after it.
-- **Context bar:** while Claude Code runs in the tab, a bar under the panes fills up as its context window does, colored by what's in it (system prompt, tools, MCP, memory files, skills, messages) with the autocompact buffer marked at the end, plus tokens used, % of the window and % left until auto-compact. Hover it for the full breakdown. The live total comes from the session transcript; the breakdown comes from running Claude Code's own `/context` in that folder in the background (no API call, refreshed every 10 minutes). Sessions under a separate `CLAUDE_CONFIG_DIR` (e.g. `~/.claude-personal`) are found too: every `~/.claude*` folder is searched. Turn it off with `agent.context_bar: false` or in Settings.
+- **Context bar:** while Claude Code runs in the tab, a bar under the panes fills up as its context window does, colored by what's in it (system prompt, tools, MCP, memory files, skills, messages) with the autocompact buffer marked at the end, plus tokens used, % of the window and % left until auto-compact. Hover it for the full breakdown. The live total comes from the session transcript; the breakdown comes from running Claude Code's own `/context` in that folder in the background (no API call, refreshed every 10 minutes and right after Claude Code's `settings.json` changes, e.g. `/autocompact`). Sessions under a separate `CLAUDE_CONFIG_DIR` (e.g. `~/.claude-personal`) are found too: every `~/.claude*` folder is searched. Turn it off with `agent.context_bar: false` or in Settings.
 - **Memories (claude-mem):** while the [claude-mem](https://github.com/thedotmack/claude-mem) worker runs, the context bar shows how many memories it holds (◈ 629 memories). Hover it to see the project's newest ones: type (bugfix, feature, discovery, change, refactor, decision), title, age and summary. Click it, or run **Memory: open claude-mem viewer** from the palette, to open claude-mem's viewer.
 - **Herdr agent strip:** while [Herdr](https://herdr.dev) runs in the tab, a row above the context bar shows each of its agents with its status, name and how full its context is, and the context bar follows the agent Herdr has focused.
-- **Agent tools setup:** the first launch offers, once, to install claude-mem and Herdr in a new tab. **Set up agent tools** in the palette does the same later.
+- **Agent tools setup (optional):** the first launch asks, once, about each of claude-mem and Herdr separately; the ones you say yes to install in a new tab, and Skip leaves them out. **Set up agent tools** in the palette does the same later.
 - **Paste images into agents:** ⌘V with an image (e.g. a screenshot) on the clipboard sends it to Claude Code or Codex.
-- **Sessions come back:** when you close the window, each pane's folder is saved, along with the exact Claude Code conversation running in it. At the next launch, every tab and split reopens with `claude --resume <that session>`. Codex panes resume their latest conversation in that folder. When you quit the agent, you're left at a shell.
+- **Sessions come back:** when you close the window, each pane's folder is saved, along with the exact Claude Code conversation running in it. At the next launch, every tab and split reopens with `claude --resume <that session>`. Codex panes resume their latest conversation in that folder. When you quit the agent, you're left at a shell. If Claude Code crashes (zsh), `claude --resume <that session>` is typed at the prompt for you: press Enter to carry on.
 
 <p align="center"><img src="docs/img/context-breakdown.png" width="49%" alt="The context bar's hover breakdown: system prompt, tools, MCP, skills, messages, free space and the autocompact buffer"> <img src="docs/img/memories.png" width="49%" alt="Hovering the memory chip lists the project's newest claude-mem memories with type, title, age and summary"></p>
 

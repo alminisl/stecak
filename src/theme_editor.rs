@@ -184,7 +184,7 @@ impl Editor {
         Outcome::Preview(c)
     }
 
-    fn cancel(&mut self) -> Outcome {
+    pub fn cancel(&mut self) -> Outcome {
         self.open = false;
         Outcome::Cancel(std::mem::take(&mut self.original))
     }

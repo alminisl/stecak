@@ -15,6 +15,8 @@ pub struct Palette {
     pub open: bool,
     pub query: String,
     pub selected: usize,
+    /// Set while picking what a new keybinding does: the combo being bound.
+    pub binding: Option<String>,
     all: Vec<Entry>,
 }
 
@@ -28,7 +30,7 @@ pub enum Key<'a> {
 }
 
 /// (label, macOS keys, other keys, id)
-const ACTIONS: &[(&str, &str, &str, &str)] = &[
+pub const ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("Ask AI for a command", "⌘I", "Ctrl+Shift+I", "ask-ai"),
     ("Explain last error with the agent", "⌘⇧E", "Ctrl+Shift+X", "explain-error"),
     ("Send selection to agent", "⌘⇧L", "Ctrl+Shift+L", "send-to-agent"),
@@ -62,6 +64,7 @@ const ACTIONS: &[(&str, &str, &str, &str)] = &[
     ("Theme editor", "", "", "theme-editor"),
     ("Open themes folder (.itermcolors, .yaml)", "", "", "themes-folder"),
     ("Keyboard shortcuts", "⌘/", "Ctrl+Shift+/", "shortcuts"),
+    ("Add keybinding…", "", "", "add-keybinding"),
     ("Check for updates", "", "", "check-updates"),
     ("Memory: open claude-mem viewer", "", "", "mem-viewer"),
     ("Set up agent tools (claude-mem, Herdr)", "", "", "setup-tools"),
@@ -100,7 +103,10 @@ impl Palette {
         match key {
             Key::Up => self.selected = self.selected.saturating_sub(1),
             Key::Down => self.selected = (self.selected + 1).min(n.saturating_sub(1)),
-            Key::Escape => self.open = false,
+            Key::Escape => {
+                self.open = false;
+                self.binding = None;
+            }
             Key::Backspace => {
                 self.query.pop();
                 self.selected = 0;

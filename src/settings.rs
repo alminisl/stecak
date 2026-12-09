@@ -1,5 +1,5 @@
-//! In-app settings page (Cmd+,). Drawn with the terminal's own renderer, so it costs
-//! no extra UI toolkit, and every change is applied live and written back to the config.
+//! Settings model (Cmd+,): every row, its value, its control and how it changes. Shown in
+//! the Settings window (`prefs.rs`); every change is applied live and written to the config.
 
 use crate::config::{ColorConfig, Config};
 use crate::theme;
@@ -15,6 +15,7 @@ pub enum Item {
     Bosancica,
     Opacity,
     Blur,
+    BlurRadius,
     Padding,
     ImagePath,
     ImageOpacity,
@@ -28,10 +29,10 @@ pub enum Item {
     AgentNotifications,
     ContextBar,
     CheckUpdates,
-    Shortcuts,
     OpenFile,
 }
 
+/// Rows in section order (↑↓ walks them all; the window shows the selected row's section).
 pub const ITEMS: &[Item] = &[
     Item::Theme,
     Item::ThemeEditor,
@@ -42,22 +43,49 @@ pub const ITEMS: &[Item] = &[
     Item::Bosancica,
     Item::Opacity,
     Item::Blur,
+    Item::BlurRadius,
     Item::Padding,
+    Item::AlwaysShowTabs,
     Item::ImagePath,
     Item::ImageOpacity,
     Item::ImageTint,
     Item::ImageFit,
     Item::Scrollback,
     Item::OptionAsAlt,
-    Item::AlwaysShowTabs,
     Item::Welcome,
     Item::RestoreSession,
+    Item::CheckUpdates,
     Item::AgentNotifications,
     Item::ContextBar,
-    Item::CheckUpdates,
-    Item::Shortcuts,
     Item::OpenFile,
 ];
+
+/// Sidebar sections: (title, subtitle, range of ITEMS).
+pub const SECTIONS: &[(&str, &str, std::ops::Range<usize>)] = &[
+    ("Appearance", "Theme, colors and font", 0..7),
+    ("Window", "Transparency, blur and layout", 7..12),
+    ("Background", "An image behind the terminal, like iTerm2", 12..16),
+    ("Terminal", "Scrollback, keyboard and startup", 16..21),
+    ("AI & Agents", "Claude Code and Codex helpers", 21..23),
+    ("Advanced", "Everything else lives in the config file", 23..24),
+];
+
+/// How a row is edited in the Settings window.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Control {
+    Toggle,
+    Slider,
+    Stepper,
+    Choice,
+    Text,
+    Button,
+}
+
+pub fn section_of(item: usize) -> usize {
+    SECTIONS.iter().position(|(_, _, r)| r.contains(&item)).unwrap_or(0)
+}
+
+const MAX_BLUR: f32 = 64.0;
 
 const FITS: [&str; 4] = ["cover", "contain", "stretch", "center"];
 
@@ -79,7 +107,6 @@ pub enum Outcome {
     None,
     Changed(Config),
     OpenFile,
-    Shortcuts,
     ThemeEditor,
 }
 
@@ -91,7 +118,7 @@ impl Item {
     pub fn label(self) -> &'static str {
         match self {
             Item::Theme => "Theme",
-            Item::ThemeEditor => "  Customize theme…",
+            Item::ThemeEditor => "Colors",
             Item::Font => "Font",
             Item::FontSize => "Font size",
             Item::LineHeight => "Line height",
@@ -99,11 +126,12 @@ impl Item {
             Item::Bosancica => "Bosančica mode (⌘⇧B)",
             Item::Opacity => "Window opacity",
             Item::Blur => "Background blur",
+            Item::BlurRadius => "Blur strength",
             Item::Padding => "Padding",
-            Item::ImagePath => "Background image",
-            Item::ImageOpacity => "  Image opacity",
-            Item::ImageTint => "  Color tint over image",
-            Item::ImageFit => "  Image fit",
+            Item::ImagePath => "Image",
+            Item::ImageOpacity => "Image opacity",
+            Item::ImageTint => "Color tint over image",
+            Item::ImageFit => "Image fit",
             Item::Scrollback => "Scrollback lines",
             Item::OptionAsAlt => "Option key as Alt",
             Item::AlwaysShowTabs => "Always show tab bar",
@@ -112,8 +140,41 @@ impl Item {
             Item::AgentNotifications => "Agent notifications",
             Item::ContextBar => "Claude context bar",
             Item::CheckUpdates => "Check for updates at launch",
-            Item::Shortcuts => "Keyboard shortcuts…",
-            Item::OpenFile => "Open config file…",
+            Item::OpenFile => "Config file",
+        }
+    }
+
+    pub fn control(self) -> Control {
+        match self {
+            Item::Opacity | Item::BlurRadius | Item::ImageOpacity | Item::ImageTint => Control::Slider,
+            Item::FontSize | Item::LineHeight | Item::Padding | Item::Scrollback => Control::Stepper,
+            Item::Theme | Item::Font | Item::ImageFit => Control::Choice,
+            Item::ImagePath => Control::Text,
+            Item::ThemeEditor | Item::OpenFile => Control::Button,
+            _ => Control::Toggle,
+        }
+    }
+
+    /// Slider position, 0..1.
+    pub fn fraction(self, c: &Config) -> f32 {
+        match self {
+            Item::Opacity => c.window.opacity,
+            Item::BlurRadius => c.window.blur_radius as f32 / MAX_BLUR,
+            Item::ImageOpacity => c.background_image.opacity,
+            Item::ImageTint => c.background_image.tint,
+            _ => 0.0,
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    pub fn set_fraction(self, c: &mut Config, f: f32) {
+        let pct = (f.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        match self {
+            Item::Opacity => c.window.opacity = pct,
+            Item::BlurRadius => c.window.blur_radius = ((f * MAX_BLUR).round() as u32).max(1),
+            Item::ImageOpacity => c.background_image.opacity = pct,
+            Item::ImageTint => c.background_image.tint = pct,
+            _ => {}
         }
     }
 
@@ -128,10 +189,9 @@ impl Item {
             Item::Bosancica => on_off(c.bosancica.enabled),
             Item::Opacity => format!("{:.0}%", c.window.opacity * 100.0),
             Item::Blur => on_off(c.window.blur),
+            Item::BlurRadius => format!("{}", c.window.blur_radius),
             Item::Padding => format!("{:.0}", c.window.padding),
-            Item::ImagePath => {
-                if c.background_image.path.is_empty() { "none — ⏎ to type a path, or drop an image".into() } else { c.background_image.path.clone() }
-            }
+            Item::ImagePath => c.background_image.path.clone(),
             Item::ImageOpacity => format!("{:.0}%", c.background_image.opacity * 100.0),
             Item::ImageTint => format!("{:.0}%", c.background_image.tint * 100.0),
             Item::ImageFit => c.background_image.fit.clone(),
@@ -143,7 +203,6 @@ impl Item {
             Item::AgentNotifications => on_off(c.agent.notifications),
             Item::ContextBar => on_off(c.agent.context_bar),
             Item::CheckUpdates => on_off(c.check_for_updates),
-            Item::Shortcuts => if cfg!(target_os = "macos") { "⌘/".into() } else { "Ctrl+Shift+/".into() },
             Item::OpenFile => crate::config::find_config_path().map_or("creates ~/.config/stecak/config.yaml".into(), |p| crate::browser::tilde(&p)),
         }
     }
@@ -158,6 +217,7 @@ impl Item {
             Item::Bosancica => c.bosancica.enabled = !c.bosancica.enabled,
             Item::Opacity => c.window.opacity = ((c.window.opacity + 0.05 * d).clamp(0.0, 1.0) * 100.0).round() / 100.0,
             Item::Blur => c.window.blur = !c.window.blur,
+            Item::BlurRadius => c.window.blur_radius = (c.window.blur_radius as i32 + 4 * dir).clamp(1, MAX_BLUR as i32) as u32,
             Item::Padding => c.window.padding = (c.window.padding + 2.0 * d).clamp(0.0, 64.0),
             Item::ImagePath => return false,
             Item::ImageOpacity => c.background_image.opacity = ((c.background_image.opacity + 0.05 * d).clamp(0.0, 1.0) * 100.0).round() / 100.0,
@@ -175,7 +235,7 @@ impl Item {
             Item::ContextBar => c.agent.context_bar = !c.agent.context_bar,
             Item::CheckUpdates => c.check_for_updates = !c.check_for_updates,
             // Need the font / theme lists: see Settings::cycle_font and cycle_theme.
-            Item::Theme | Item::Font | Item::ThemeEditor | Item::OpenFile | Item::Shortcuts => return false,
+            Item::Theme | Item::Font | Item::ThemeEditor | Item::OpenFile => return false,
         }
         true
     }
@@ -265,7 +325,6 @@ impl Settings {
             Key::Right => item.adjust(&mut c, 1),
             Key::Enter => match item {
                 Item::OpenFile => return Outcome::OpenFile,
-                Item::Shortcuts => return Outcome::Shortcuts,
                 Item::ThemeEditor => return Outcome::ThemeEditor,
                 Item::ImagePath => {
                     self.editing = Some(cfg.background_image.path.clone());
@@ -341,6 +400,7 @@ pub fn shortcuts() -> &'static [(&'static str, &'static str)] {
             ("⌘F  ⌘G / ⌘⇧G", "Find, next / previous match"),
             ("⌘C / ⌘V", "Copy / paste"),
             ("⌘K", "Clear scrollback"),
+            ("⌘⌫", "Delete to start of line (Ctrl+U)"),
             ("⌘= / ⌘- / ⌘0", "Font bigger / smaller / reset"),
             ("⌘⇧A", "Open agent (claude) in a split"),
             ("⌘J", "Show / hide the agent chat panel"),

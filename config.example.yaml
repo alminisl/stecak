@@ -75,3 +75,9 @@ colors:
   search_current: "#fab387"
   palette: ["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de",
             "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8"]
+
+# Your own shortcuts (they win over built-in ones): a palette action id, theme:<name>,
+# font:<family>, or send:<text> to type into the shell. Palette: "Add keybinding…".
+# keybindings:
+#   cmd+shift+h: split-right
+#   ctrl+backspace: "send:\x17"

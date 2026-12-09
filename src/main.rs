@@ -39,6 +39,7 @@ mod menu {
 mod mouse;
 mod palette;
 mod pane;
+mod prefs;
 mod profiles;
 mod renderer;
 mod restore;
@@ -93,8 +94,9 @@ enum UpdateUi {
     Failed(String, String),
     /// The last run crashed: offer to report it.
     Crashed(crash::Report),
-    /// First launch: offer to install these agent tools.
-    Setup(Vec<&'static str>),
+    /// First launch: ask about each missing agent tool in turn (first = asking now), then
+    /// install the ones you said yes to.
+    Setup(Vec<&'static str>, Vec<&'static str>),
 }
 
 struct Tab {
@@ -152,6 +154,8 @@ struct CiState {
 
 struct ContextState {
     session: String,
+    /// The pane Claude runs in, to offer `claude --resume` there if it crashes.
+    pane: PaneId,
     cwd: PathBuf,
     transcript: Option<PathBuf>,
     mtime: Option<SystemTime>,
@@ -230,6 +234,8 @@ struct App {
     search_gen: u64,
     settings: Settings,
     editor: theme_editor::Editor,
+    /// The Settings window, while it's open.
+    prefs: Option<prefs::Prefs>,
     /// "✗ exit 1 · Explain · Fix" chip on the focused pane: (pane, Explain, Fix) as drawn.
     fail_chip: Option<(PaneId, Rect, Rect)>,
     /// Per pane, the failed command (`CommandRecord::seq`) whose chip was used or typed past.
@@ -251,6 +257,9 @@ struct App {
     /// Clipboard text waiting for "Paste N lines?" to be confirmed, and that popup's buttons.
     paste_confirm: Option<String>,
     paste_buttons: Option<(Rect, Rect)>,
+    /// "Press the new shortcut" popup is up (palette "Add keybinding…").
+    recording_key: bool,
+    record_buttons: Option<(Rect, Rect)>,
     /// Last key press: the cursor blink restarts from it, and stops 10 s after it.
     last_key: Instant,
     /// Visual bell: the pane that rang and when.
@@ -357,6 +366,7 @@ impl App {
             search_gen: 0,
             settings: Settings::default(),
             editor: Default::default(),
+            prefs: None,
             fail_chip: None,
             fail_dismissed: HashMap::new(),
             sessions: browser::Browser::default(),
@@ -371,6 +381,8 @@ impl App {
             update_buttons: None,
             paste_confirm: None,
             paste_buttons: None,
+            recording_key: false,
+            record_buttons: None,
             last_key: Instant::now(),
             flash: None,
             access: None,
@@ -642,18 +654,164 @@ impl App {
             }
         }
         self.resize_all();
+        self.prefs_redraw();
     }
 
     fn themes_dir(&self) -> PathBuf {
         self.config_dir().join("themes")
     }
 
-    fn open_theme_editor(&mut self) {
-        self.settings.open = false;
+    /// The theme editor opens inside the Settings window, on the Appearance section.
+    fn open_theme_editor(&mut self, event_loop: &ActiveEventLoop) {
         self.palette.open = false;
+        self.open_prefs(event_loop, Some(0));
+        self.start_editor();
+    }
+
+    fn start_editor(&mut self) {
         let dir = self.themes_dir();
         self.editor.open(&self.config, theme::all(&dir), browser::tilde(&dir));
+        self.prefs_redraw();
+    }
+
+    /// Open the Settings window (or bring it to the front), optionally on a section.
+    fn open_prefs(&mut self, event_loop: &ActiveEventLoop, section: Option<usize>) {
+        if let Some(p) = self.prefs.as_mut() {
+            p.section = section.unwrap_or(p.section);
+            p.window.focus_window();
+            return self.prefs_redraw();
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Stećak Settings")
+            .with_inner_size(winit::dpi::LogicalSize::new(880.0, 660.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 560.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => return log::error!("could not open the settings window: {e}"),
+        };
+        let renderer = Renderer::new(window.clone(), event_loop.owned_display_handle(), &self.config);
+        let dir = self.themes_dir();
+        self.settings.open = false;
+        self.settings.toggle(&dir);
+        self.settings.fonts = self.r().monospace_families().to_vec();
+        self.settings.bosancica_font_ok = self.r().has_bosancica();
+        let section = section.unwrap_or_else(|| settings::section_of(self.settings.selected));
+        self.prefs = Some(prefs::Prefs::new(window, renderer, section));
+        self.prefs_redraw();
+    }
+
+    fn close_prefs(&mut self) {
+        if self.editor.open {
+            let outcome = self.editor.cancel();
+            self.editor_outcome(outcome);
+        }
+        self.prefs = None;
+        self.settings.open = false;
+        self.settings.editing = None;
         self.mark_dirty();
+    }
+
+    fn prefs_redraw(&self) {
+        if let Some(p) = &self.prefs {
+            p.window.request_redraw();
+        }
+    }
+
+    fn draw_prefs(&mut self) {
+        let dir = browser::tilde(&self.themes_dir());
+        let Some(p) = self.prefs.as_mut() else { return };
+        p.draw(&self.theme, &self.settings, &self.config, &dir);
+        if self.editor.open {
+            self.editor.draw(&mut p.renderer, &self.theme, &self.config);
+        }
+        p.renderer.present(rgba(self.theme.bg, 1.0));
+    }
+
+    fn settings_outcome(&mut self, outcome: settings::Outcome, event_loop: &ActiveEventLoop) {
+        match outcome {
+            settings::Outcome::Changed(cfg) => self.apply_and_save(cfg),
+            settings::Outcome::OpenFile => self.open_config_file(),
+            settings::Outcome::ThemeEditor => self.open_theme_editor(event_loop),
+            settings::Outcome::None => {}
+        }
+        if !self.settings.open {
+            return self.close_prefs(); // Escape
+        }
+        if let Some(p) = self.prefs.as_mut() {
+            // The keyboard walks every row; show the section of the one selected.
+            if p.section < settings::SECTIONS.len() {
+                p.section = settings::section_of(self.settings.selected);
+            }
+        }
+        self.prefs_redraw();
+    }
+
+    /// Events for the Settings window.
+    fn prefs_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let Some(p) = self.prefs.as_mut() else { return };
+        match event {
+            WindowEvent::CloseRequested => return self.close_prefs(),
+            WindowEvent::Resized(size) => p.renderer.resize(size.width, size.height),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => p.renderer.reload_fonts(&self.config, scale_factor as f32),
+            WindowEvent::Focused(f) => p.focused = f,
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                p.mouse = (position.x as f32, position.y as f32);
+                let (x, y) = p.mouse;
+                if self.editor.dragging() {
+                    let outcome = self.editor.motion(x, y, &self.config);
+                    self.editor_outcome(outcome);
+                } else if p.dragging() {
+                    // Preview while dragging; saved on release.
+                    if let settings::Outcome::Changed(cfg) = p.motion(&self.config) {
+                        self.apply_config(cfg);
+                    }
+                }
+                return;
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let (x, y) = p.mouse;
+                if self.editor.open {
+                    let outcome = self.editor.press(x, y, &self.config);
+                    self.editor_outcome(outcome);
+                } else {
+                    let outcome = p.press(&mut self.settings, &self.config);
+                    self.settings_outcome(outcome, event_loop);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                if self.editor.dragging() {
+                    self.editor.release();
+                } else if p.release() {
+                    let cfg = self.config.clone();
+                    self.apply_and_save(cfg);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let close = matches!(event.key_without_modifiers(), Key::Character(ref c) if c == "w") && input::is_app_modifier(self.modifiers);
+                if close {
+                    return self.close_prefs();
+                }
+                if self.editor.open {
+                    self.editor_key(&event);
+                } else {
+                    self.settings_key(&event, event_loop);
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+                if ["itermcolors", "yaml", "yml"].contains(&ext.as_str()) {
+                    self.import_theme(&path);
+                } else if ["png", "jpg", "jpeg", "webp"].contains(&ext.as_str()) {
+                    let mut cfg = self.config.clone();
+                    cfg.background_image.path = path.display().to_string();
+                    self.apply_and_save(cfg);
+                }
+            }
+            WindowEvent::RedrawRequested => return self.draw_prefs(),
+            _ => return,
+        }
+        self.prefs_redraw();
     }
 
     fn open_themes_folder(&self) {
@@ -726,11 +884,11 @@ impl App {
         cfg.colors = colors;
         self.apply_and_save(cfg);
         if self.editor.open {
-            self.open_theme_editor();
+            self.start_editor();
         }
     }
 
-    /// Apply a config change made in the app (settings page / font zoom) and persist it.
+    /// Apply a config change made in the app (Settings window / font zoom) and persist it.
     fn apply_and_save(&mut self, new: Config) {
         if let Err(e) = config::save(&new, &self.config_path) {
             log::error!("could not save config: {e}");
@@ -837,7 +995,7 @@ impl App {
 
     /// The Claude Code pane in the active tab (the focused one first): (session id, folder),
     /// and whether Herdr was seen on the way (its focused agent counts as the Claude pane).
-    fn claude_in_tab(&self) -> (Option<(String, PathBuf)>, bool) {
+    fn claude_in_tab(&self) -> (Option<(String, PathBuf, PaneId)>, bool) {
         let Some(t) = self.tabs.get(self.active) else { return (None, false) };
         let mut ids = vec![];
         t.root.leaves(&mut ids);
@@ -849,16 +1007,28 @@ impl App {
             if name.contains("herdr") {
                 herdr = true;
                 let a = self.herdr.as_ref()?.iter().find(|a| a.focused)?;
-                return Some((a.session.clone()?, a.cwd.clone()));
+                return Some((a.session.clone()?, a.cwd.clone(), id));
             }
             if !name.contains("claude") {
                 return None;
             }
             let (session, cwd) = agents::claude_session(p.foreground_pid()?)?;
             let cwd = if cwd.as_os_str().is_empty() { p.cwd()? } else { cwd };
-            Some((session, cwd))
+            Some((session, cwd, id))
         });
         (found, herdr)
+    }
+
+    /// Claude Code exited with an error (it can crash, e.g. on a hook result it can't draw):
+    /// type `claude --resume <session>` at the prompt, unrun, so Enter brings the session back.
+    fn offer_resume(&mut self, pane: PaneId, session: &str) {
+        let Some(p) = self.panes.get(&pane) else { return };
+        let crashed = p.last_command.lock().as_ref().is_some_and(|c| c.exit != 0 && c.command.trim_start().starts_with("claude"));
+        let at_prompt = p.foreground_process().is_none_or(|n| !n.to_lowercase().contains("claude"));
+        if crashed && at_prompt {
+            p.write(format!("claude --resume {session}").as_bytes());
+            self.mark_dirty();
+        }
     }
 
     /// Refresh the context bar: at most once a second (or right away when the tab, focus or
@@ -880,10 +1050,14 @@ impl App {
             herdr::fetch_async(self.proxy.clone());
         }
         match found {
-            None => self.context = None,
-            Some((session, cwd)) => {
+            None => {
+                if let Some(old) = self.context.take() {
+                    self.offer_resume(old.pane, &old.session);
+                }
+            }
+            Some((session, cwd, pane)) => {
                 if self.context.as_ref().is_none_or(|c| c.session != session) {
-                    self.context = Some(ContextState { session, cwd: cwd.clone(), transcript: None, mtime: None, used: None });
+                    self.context = Some(ContextState { session, pane, cwd: cwd.clone(), transcript: None, mtime: None, used: None });
                     self.dirty = true;
                 }
                 let c = self.context.as_mut().unwrap();
@@ -902,11 +1076,14 @@ impl App {
                     self.mem_project = project.clone();
                     mem::fetch_async(project, self.proxy.clone());
                 }
-                // The breakdown barely changes within a session: refresh it every 10 minutes.
-                if self.breakdowns.get(&cwd).is_none_or(|b| b.0.elapsed() > Duration::from_secs(600)) {
+                // The breakdown barely changes within a session: refresh it every 10 minutes, or
+                // right away when settings.json changes (`/autocompact`, `/model` save there).
+                let config_dir = c.transcript.as_deref().and_then(context::config_dir_of);
+                let settings = config_dir.clone().or_else(|| dirs::home_dir().map(|h| h.join(".claude"))).map(|d| d.join("settings.json"));
+                let settings_age = settings.and_then(|p| p.metadata().ok()?.modified().ok()?.elapsed().ok());
+                if self.breakdowns.get(&cwd).is_none_or(|b| b.0.elapsed() > Duration::from_secs(600) || settings_age.is_some_and(|age| age < b.0.elapsed())) {
                     let old = self.breakdowns.remove(&cwd).and_then(|b| b.1);
                     self.breakdowns.insert(cwd.clone(), (Instant::now(), old));
-                    let config_dir = c.transcript.as_deref().and_then(context::config_dir_of);
                     context::fetch_async(cwd, config_dir, self.proxy.clone());
                 }
             }
@@ -1008,7 +1185,7 @@ impl App {
             self.deliver(id, &text, submit);
         } else {
             let before = self.focused_id();
-            let cmd = self.config.agent.command.clone();
+            let cmd = self.agent_command();
             self.split(Dir::Horizontal, Some(&cmd));
             let Some(id) = self.focused_id().filter(|&id| Some(id) != before) else { return };
             self.pending_agent.insert(id, (text, submit));
@@ -1045,6 +1222,20 @@ impl App {
 
     /// ⌘J: hide the tab's agent (it keeps running), bring a hidden one back, or open one,
     /// as a panel on the right of the whole tab.
+    /// The agent command; Claude Code and Codex are also told how Stećak keybindings work, so you can ask it.
+    fn agent_command(&self) -> String {
+        let cmd = self.config.agent.command.clone();
+        let first = cmd.split_whitespace().next().unwrap_or_default();
+        let actions: Vec<&str> = palette::ACTIONS.iter().map(|a| a.3).collect();
+        let prompt = ai::keybindings_prompt(&self.config_path, &actions);
+        match shell::program_stem(first).as_str() {
+            "claude" => format!("{cmd} --append-system-prompt {}", shell::quote(&prompt)),
+            // `-c` values are TOML; a JSON string is also a valid TOML basic string.
+            "codex" => format!("{cmd} -c {}", shell::quote(&format!("developer_instructions={}", serde_json::Value::from(prompt)))),
+            _ => cmd,
+        }
+    }
+
     fn toggle_agent(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let shown = match tab.hidden_agent.filter(|id| self.panes.contains_key(id)) {
@@ -1063,7 +1254,7 @@ impl App {
                     None
                 }
                 None => {
-                    let cmd = self.config.agent.command.clone();
+                    let cmd = self.agent_command();
                     let shell = self.focused_pane().map(|p| p.shell.clone());
                     self.spawn_pane(Some(&cmd), None, shell)
                 }
@@ -1332,7 +1523,7 @@ impl App {
             }
             Action::Split(dir) => self.split(dir, None),
             Action::AgentSplit => {
-                let cmd = self.config.agent.command.clone();
+                let cmd = self.agent_command();
                 self.split(Dir::Horizontal, Some(&cmd));
             }
             Action::ToggleAgent => self.toggle_agent(),
@@ -1370,14 +1561,9 @@ impl App {
             Action::PrevPane => self.cycle_pane(-1),
             Action::Shortcuts => {
                 self.help_open = !self.help_open;
-                self.settings.open = false;
                 self.mark_dirty();
             }
-            Action::OpenSettings => {
-                let dir = self.themes_dir();
-                self.settings.toggle(&dir);
-                self.mark_dirty();
-            }
+            Action::OpenSettings => self.open_prefs(event_loop, None),
             Action::Copy => self.copy(),
             Action::Paste => match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                 Ok(text) if !text.is_empty() => self.paste_checked(text),
@@ -1492,10 +1678,37 @@ impl App {
     }
 
     fn menu_action(&mut self, id: &str, event_loop: &ActiveEventLoop) {
+        // Picked in the palette for "Add keybinding…": save it instead of running it.
+        if let Some(combo) = self.palette.binding.take() {
+            self.config.keybindings.insert(combo, id.to_string());
+            if let Err(e) = config::save(&self.config, &self.config_path) {
+                log::error!("could not save keybinding: {e}");
+            }
+            return;
+        }
+        // Menu shortcuts fire whichever window is in front: in Settings, ⌘W closes it and ⌘V
+        // pastes into the field being typed in, never into a terminal.
+        if self.prefs.as_ref().is_some_and(|p| p.focused) {
+            match id {
+                "close" => return self.close_prefs(),
+                "paste" => {
+                    if let (Some(buf), Ok(text)) = (self.settings.editing.as_mut(), arboard::Clipboard::new().and_then(|mut c| c.get_text())) {
+                        buf.push_str(text.lines().next().unwrap_or_default());
+                        self.prefs_redraw();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let action = match id {
             "check-updates" => return update::check_async(self.proxy.clone(), true),
             "open-config" => return self.open_config_file(),
-            "theme-editor" => return self.open_theme_editor(),
+            "add-keybinding" => {
+                self.recording_key = true;
+                return self.mark_dirty();
+            }
+            "theme-editor" => return self.open_theme_editor(event_loop),
             "themes-folder" => return self.open_themes_folder(),
             "mem-viewer" => return mouse::open_url(&mem::url()),
             "setup-tools" => return self.install_tools(&setup::missing()),
@@ -1604,12 +1817,18 @@ impl App {
                 mouse::open_url(&page);
                 None
             }
-            (UpdateUi::Setup(tools), primary) => {
+            (UpdateUi::Setup(mut ask, mut yes), primary) => {
                 setup::mark_offered(self.config_dir());
+                let tool = ask.remove(0);
                 if primary {
-                    self.install_tools(&tools);
+                    yes.push(tool);
                 }
-                None
+                if !ask.is_empty() {
+                    Some(UpdateUi::Setup(ask, yes))
+                } else {
+                    self.install_tools(&yes);
+                    None
+                }
             }
             (UpdateUi::Crashed(report), primary) => {
                 if primary {
@@ -1773,7 +1992,7 @@ impl App {
         true
     }
 
-    fn settings_key(&mut self, event: &KeyEvent) -> bool {
+    fn settings_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) -> bool {
         use settings::Key as K;
         let key = match &event.logical_key {
             Key::Named(NamedKey::ArrowUp) => K::Up,
@@ -1789,17 +2008,8 @@ impl App {
                 _ => return false,
             },
         };
-        match self.settings.handle(key, &self.config) {
-            settings::Outcome::Changed(cfg) => self.apply_and_save(cfg),
-            settings::Outcome::OpenFile => self.open_config_file(),
-            settings::Outcome::ThemeEditor => self.open_theme_editor(),
-            settings::Outcome::Shortcuts => {
-                self.settings.open = false;
-                self.help_open = true;
-            }
-            settings::Outcome::None => {}
-        }
-        self.mark_dirty();
+        let outcome = self.settings.handle(key, &self.config);
+        self.settings_outcome(outcome, event_loop);
         true
     }
 
@@ -1864,7 +2074,7 @@ impl App {
                 self.open_palette();
                 self.palette.query = arg.to_string();
             }
-            "theme-editor" => self.open_theme_editor(),
+            "theme-editor" => self.open_theme_editor(event_loop),
             "ask" => {
                 self.open_ask();
                 self.ask.query = arg.to_string();
@@ -2045,14 +2255,6 @@ impl App {
             self.dismiss_fail_chip();
             return if explain.contains(x, y) { self.explain_last_error() } else { self.fix_last_command() };
         }
-        // The theme editor is modal: it takes every click while open.
-        if self.editor.open {
-            if button == MouseButton::Left {
-                let outcome = self.editor.press(x, y, &self.config);
-                self.editor_outcome(outcome);
-            }
-            return self.mark_dirty();
-        }
         // Clicking anywhere ends a tab rename without keeping it.
         if self.renaming.take().is_some() {
             self.mark_dirty();
@@ -2061,6 +2263,12 @@ impl App {
             self.help_open = false;
             self.mark_dirty();
             return;
+        }
+        if let Some((_, cancel)) = self.record_buttons.filter(|_| self.recording_key) {
+            if cancel.contains(x, y) {
+                self.recording_key = false;
+                return self.mark_dirty();
+            }
         }
         if let Some((primary, secondary)) = self.paste_buttons.filter(|_| self.paste_confirm.is_some()) {
             if primary.contains(x, y) || secondary.contains(x, y) {
@@ -2110,13 +2318,11 @@ impl App {
                         }
                     }
                 }
-                _ => self.palette.open = false,
+                _ => {
+                    self.palette.open = false;
+                    self.palette.binding = None;
+                }
             }
-            self.mark_dirty();
-            return;
-        }
-        if self.settings.open {
-            self.settings.open = false;
             self.mark_dirty();
             return;
         }
@@ -2190,9 +2396,6 @@ impl App {
     }
 
     fn on_release(&mut self, button: MouseButton) {
-        if self.editor.dragging() {
-            return self.editor.release();
-        }
         match self.drag.take() {
             Some(Drag::Report(id)) => {
                 if let Some((_, col, row, _)) = self.hit() {
@@ -2237,11 +2440,6 @@ impl App {
     }
 
     fn on_motion(&mut self) {
-        if self.editor.dragging() {
-            let (x, y) = self.mouse;
-            let outcome = self.editor.motion(x, y, &self.config);
-            return self.editor_outcome(outcome);
-        }
         self.update_hover();
         // Redraw only when the hovered tab changes (it shows a close ×).
         let (x, y) = self.mouse;
@@ -2356,11 +2554,8 @@ impl App {
             return;
         }
         if x >= win_w - plus_w {
-            // ⚙ at the far right: settings (where the config file and shortcuts are).
-            let dir = self.themes_dir();
-            self.settings.toggle(&dir);
-            self.mark_dirty();
-            return;
+            // ⚙ at the far right: the Settings window.
+            return self.open_prefs(event_loop, None);
         }
         let idx = (x / tab_w) as usize;
         if idx < self.tabs.len() {
@@ -2697,7 +2892,7 @@ impl App {
                 // Windows installs on Restart (a running exe can't be replaced); macOS already has.
                 UpdateUi::Ready(_) => draw_update(r, theme, if cfg!(windows) { "Update ready" } else { "Update installed" }, "Restart Stećak to use the new version", Some("Restart"), "Later"),
                 UpdateUi::Failed(e, _) => draw_update(r, theme, "Update failed", e, Some("Download page"), "Close"),
-                UpdateUi::Setup(tools) => draw_update(r, theme, "Set up agent tools?", &format!("Stećak works with {}; install in a new tab", tools.join(" and ")), Some("Install"), "Not now"),
+                UpdateUi::Setup(ask, _) => draw_update(r, theme, &format!("Install {}? (optional)", ask[0]), setup::about(ask[0]), Some("Install"), "Skip"),
                 UpdateUi::Crashed(report) => draw_update(r, theme, "Stećak crashed last time", &report.summary, Some("Report on GitHub"), "Dismiss"),
             }
         });
@@ -2707,6 +2902,12 @@ impl App {
             let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
             draw_update(r, theme, &title, first.trim(), Some("Paste"), "Cancel")
         });
+        self.record_buttons = None;
+        if self.recording_key {
+            let agent = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+Shift+J" };
+            let sub = format!("Then pick what it does. Or ask the agent ({agent}) to set them up");
+            self.record_buttons = draw_update(r, theme, "Press the new shortcut", &sub, None, "Cancel");
+        }
         self.sessions_layout = None;
         if self.sessions.open {
             self.sessions_layout = Some(draw_sessions(r, theme, &self.sessions));
@@ -2717,16 +2918,6 @@ impl App {
         }
         if self.help_open {
             draw_shortcuts(r, theme);
-        }
-        if self.settings.open {
-            self.settings.bosancica_font_ok = r.has_bosancica();
-            if self.settings.fonts.is_empty() {
-                self.settings.fonts = r.monospace_families().to_vec();
-            }
-            draw_settings(r, theme, &self.settings, config);
-        }
-        if self.editor.open {
-            self.editor.draw(r, theme, config);
         }
 
         let t1 = Instant::now();
@@ -3368,7 +3559,11 @@ fn draw_palette(r: &mut Renderer, theme: &Theme, p: &palette::Palette) -> (Rect,
     r.rect(x, y, w, r.scale.max(1.0), rgba(theme.palette[4], 1.0));
     let pad = 2.0 * cw;
     let dy = ((lh - ch) / 2.0).round();
-    let query = if p.query.is_empty() { "Type a command, theme or font…".to_string() } else { format!("{}▏", p.query) };
+    let query = if let Some(combo) = p.binding.as_ref().filter(|_| p.query.is_empty()) {
+        format!("Pick what {combo} does…")
+    } else if p.query.is_empty() {
+        "Type a command, theme or font…".to_string()
+    } else { format!("{}▏", p.query) };
     r.text("›", x + pad, y + dy + lh * 0.3, x + w, rgba(theme.palette[4], 1.0));
     r.text(&query, x + pad + 2.0 * cw, y + dy + lh * 0.3, x + w - pad, rgba(theme.fg, if p.query.is_empty() { 0.5 } else { 1.0 }));
     let items = p.visible();
@@ -3415,36 +3610,6 @@ fn desktop_notification(title: &str, body: &str) {
     if let Err(e) = result {
         log::warn!("notification failed: {e}");
     }
-}
-
-fn draw_settings(r: &mut Renderer, theme: &Theme, settings: &Settings, cfg: &Config) {
-    let (cw, ch) = r.cell();
-    let (win_w, win_h) = r.size();
-    let rows: Vec<_> = settings.rows(cfg).collect();
-    let line_h = (ch * 1.35).round();
-    let w = (cw * 72.0).min(win_w - 4.0 * cw);
-    let h = line_h * (rows.len() as f32 + 4.0);
-    let (x, y) = (((win_w - w) / 2.0).round(), ((win_h - h) / 2.0).round().max(0.0));
-    // Dim everything behind the panel.
-    r.rect(0.0, 0.0, win_w, win_h, [0.0, 0.0, 0.0, 0.45]);
-    r.rect(x, y, w, h, rgba(theme.tab_bar, 0.98));
-    r.rect(x, y, w, r.scale.max(1.0), rgba(theme.palette[4], 1.0));
-    let pad = 2.0 * cw;
-    let text_dy = ((line_h - ch) / 2.0).round();
-    r.text("Settings", x + pad, y + text_dy + line_h * 0.3, x + w - pad, rgba(theme.fg, 1.0));
-    let value_x = x + pad + 30.0 * cw;
-    for (i, (label, value, selected)) in rows.into_iter().enumerate() {
-        let ry = y + line_h * (i as f32 + 1.5);
-        if selected {
-            r.rect(x + cw, ry, w - 2.0 * cw, line_h, rgba(theme.tab_active, 1.0));
-        }
-        let a = if selected { 1.0 } else { 0.75 };
-        r.text(label, x + pad, ry + text_dy, value_x - cw, rgba(theme.fg, a));
-        let shown = if selected && !value.is_empty() && settings.editing.is_none() { format!("‹ {value} ›") } else { value };
-        r.text(&shown, value_x, ry + text_dy, x + w - pad, rgba(if selected { theme.palette[4] } else { theme.fg }, a));
-    }
-    let hint = "↑↓ select  ←→ change  ⏎ edit  esc close  · drop an image here";
-    r.text(hint, x + pad, y + h - line_h + text_dy, x + w - pad, rgba(theme.fg, 0.5));
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -3619,7 +3784,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.load_background();
         // A newer-version popup replaces this one; the crash is offered again next launch.
         if std::env::var_os("STECAK_DEMO").is_none() {
-            self.update = crash::pending(self.config_dir()).map(UpdateUi::Crashed).or_else(|| setup::offer(self.config_dir()).map(UpdateUi::Setup));
+            self.update = crash::pending(self.config_dir()).map(UpdateUi::Crashed).or_else(|| setup::offer(self.config_dir()).map(|ask| UpdateUi::Setup(ask, vec![])));
         }
         if self.config.check_for_updates && std::env::var_os("STECAK_DEMO").is_none() {
             update::check_async(self.proxy.clone(), false);
@@ -3749,7 +3914,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.prefs.as_ref().is_some_and(|p| p.window.id() == id) {
+            return self.prefs_event(event_loop, event);
+        }
         if let (Some(a), Some(w)) = (self.access.as_mut(), self.window.as_ref()) {
             a.process_event(w, &event);
         }
@@ -3801,6 +3969,16 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.last_key = Instant::now();
                 let app_mod = input::is_app_modifier(self.modifiers);
+                if self.recording_key {
+                    if event.logical_key == Key::Named(NamedKey::Escape) && self.modifiers.is_empty() {
+                        self.recording_key = false;
+                    } else if let Some(combo) = input::combo(&event, self.modifiers) {
+                        self.recording_key = false;
+                        self.open_palette();
+                        self.palette.binding = Some(combo);
+                    }
+                    return self.mark_dirty();
+                }
                 if self.help_open && !app_mod {
                     self.help_open = false;
                     self.mark_dirty();
@@ -3832,17 +4010,18 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.ask.open && !app_mod && self.ask_key(&event) {
                     return;
                 }
-                if self.editor.open && !app_mod && self.editor_key(&event) {
-                    return;
-                }
-                if self.settings.open && !app_mod && self.settings_key(&event) {
-                    return;
-                }
                 if self.search.open && !app_mod && self.search_key(&event) {
                     return;
                 }
                 if self.renaming.is_some() && !app_mod && self.rename_key(&event) {
                     return;
+                }
+                let combo = input::combo(&event, self.modifiers);
+                if let Some(bound) = combo.and_then(|c| self.config.keybindings.iter().find(|(k, _)| input::normalize(k) == c)).map(|(_, v)| v.clone()) {
+                    return match bound.strip_prefix("send:") {
+                        Some(text) => self.handle_action(Action::Write(text.as_bytes().to_vec()), event_loop),
+                        None => self.menu_action(&bound, event_loop),
+                    };
                 }
                 let app_cursor = self.focused_pane().is_some_and(|p| p.term.lock().mode().contains(TermMode::APP_CURSOR));
                 if let Some(action) = input::translate(&event, self.modifiers, app_cursor, self.config.option_as_alt) {
@@ -3875,13 +4054,8 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(_) => {}
             WindowEvent::DroppedFile(path) => {
                 let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-                let is_image = ["png", "jpg", "jpeg", "webp"].contains(&ext.as_str());
-                if ext == "itermcolors" || (self.editor.open && ["yaml", "yml"].contains(&ext.as_str())) {
+                if ext == "itermcolors" {
                     self.import_theme(&path);
-                } else if self.settings.open && is_image {
-                    let mut cfg = self.config.clone();
-                    cfg.background_image.path = path.display().to_string();
-                    self.apply_and_save(cfg);
                 } else {
                     // Like other terminals: dropping a file types its path, quoted for the
                     // pane's shell.

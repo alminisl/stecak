@@ -52,6 +52,48 @@ pub fn is_app_modifier(m: ModifiersState) -> bool {
     }
 }
 
+/// Canonical form of a user keybinding ("Shift+Cmd+ArrowLeft" → "shift+cmd+left").
+/// Unknown modifiers give "", which never matches a key press.
+pub fn normalize(combo: &str) -> String {
+    let combo = combo.trim().to_lowercase();
+    // "cmd++" binds the + key itself.
+    let (mods, key) = match combo.strip_suffix("++") {
+        Some(m) => (m, "+"),
+        None => combo.rsplit_once('+').unwrap_or(("", combo.as_str())),
+    };
+    let mut on = [false; 4];
+    for m in mods.split('+').map(str::trim).filter(|m| !m.is_empty()) {
+        match m {
+            "ctrl" | "control" => on[0] = true,
+            "alt" | "opt" | "option" => on[1] = true,
+            "shift" => on[2] = true,
+            "cmd" | "command" | "super" | "win" | "meta" => on[3] = true,
+            _ => return String::new(),
+        }
+    }
+    let key = key.trim();
+    let key = match key.strip_prefix("arrow").unwrap_or(key) {
+        "return" => "enter",
+        "esc" => "escape",
+        k => k,
+    };
+    ["ctrl", "alt", "shift", "cmd"].iter().zip(on).filter(|(_, on)| *on).map(|(n, _)| *n).chain([key]).collect::<Vec<_>>().join("+")
+}
+
+/// A key press as a canonical combo (see `normalize`); None for a bare modifier.
+pub fn combo(event: &KeyEvent, m: ModifiersState) -> Option<String> {
+    let key = match &event.logical_key {
+        Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta | NamedKey::Hyper) => return None,
+        Key::Named(n) => format!("{n:?}"),
+        _ => match event.key_without_modifiers() {
+            Key::Character(c) => c.to_string(),
+            _ => return None,
+        },
+    };
+    let mods = [(m.control_key(), "ctrl+"), (m.alt_key(), "alt+"), (m.shift_key(), "shift+"), (m.super_key(), "cmd+")];
+    Some(normalize(&(mods.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect::<String>() + &key)))
+}
+
 fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Action> {
     match event.logical_key {
         Key::Named(NamedKey::Tab) if m.control_key() => return Some(if m.shift_key() { Action::PrevTab } else { Action::NextTab }),
@@ -125,6 +167,10 @@ pub fn translate(event: &KeyEvent, m: ModifiersState, app_cursor: bool, option_a
         return Some(a);
     }
     if cfg!(target_os = "macos") && m.super_key() {
+        // Cmd+Backspace deletes to line start, sent as Ctrl+U like iTerm2 and Ghostty.
+        if event.logical_key == Key::Named(NamedKey::Backspace) {
+            return Some(Action::Write(b"\x15".to_vec()));
+        }
         return None; // Unbound Cmd shortcuts are swallowed, never sent to the shell.
     }
     let bytes = encode(event, m, app_cursor, option_as_alt)?;

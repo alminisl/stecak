@@ -1,4 +1,4 @@
-//! Agent tools Stećak has support for: offered once on first launch, and from the palette.
+//! Agent tools Stećak has support for: optional, asked about one by one on first launch, and in the palette.
 //! Installing types each tool's own installer into a new tab, so the user sees it and can
 //! answer its questions (claude-mem's asks to sign in or pick a provider).
 
@@ -28,6 +28,14 @@ fn installed(name: &str) -> bool {
             }
             crate::ai::no_console(cmd.arg("--version")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
         }
+    }
+}
+
+/// One line for the first-launch question about `name`.
+pub fn about(name: &str) -> &'static str {
+    match name {
+        "claude-mem" => "Gives your agent memory across sessions; Stećak shows it in the context bar",
+        _ => "Runs several agents side by side; Stećak shows their status above the context bar",
     }
 }
 

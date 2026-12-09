@@ -49,6 +49,9 @@ pub struct Config {
     /// the default app. `{file}`, `{line}` and `{col}` are filled in, e.g. "nvim +{line} {file}";
     /// terminal editors (vim, nvim, hx, nano, micro…) open in a new tab.
     pub editor: String,
+    /// Your own shortcuts, winning over built-in ones: combo → palette action id (`split-right`,
+    /// `theme:Dracula`…) or `send:<text>` to type into the shell. E.g. `cmd+shift+h: split-right`.
+    pub keybindings: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -245,6 +248,7 @@ impl Default for Config {
             visual_bell: false,
             shell_integration: true,
             editor: String::new(),
+            keybindings: Default::default(),
         }
     }
 }
