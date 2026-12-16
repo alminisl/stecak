@@ -430,5 +430,46 @@ pub fn save(cfg: &Config, path: &Path) -> std::io::Result<()> {
     } else {
         format!("# Stećak configuration (hot-reloaded on save; also editable from the settings page, Cmd+,)\n{}", serde_yaml::to_string(cfg).map_err(std::io::Error::other)?)
     };
-    std::fs::write(path, text)
+    atomic_write(path, text.as_bytes())
+}
+
+/// Replace a complete file in the same directory. Follow existing config symlinks
+/// so saving preferences doesn't replace a user's dotfiles link.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let target = if path.is_symlink() { path.canonicalize()? } else { path.to_owned() };
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(".stecak-{}-{n}.tmp", std::process::id()));
+        match options.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        if let Ok(meta) = target.metadata() {
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
 }

@@ -30,7 +30,6 @@ const OUTPUT_CAP: usize = 32 * 1024;
 
 /// Follows OSC 133 marks in a pane's output stream: `C` = command output starts (with
 /// `cmdline=`), `D;<exit>` = it finished. Runs on the PTY reader thread.
-/// shortcut: a mark split across two reads is missed, like OSC 9 notifications.
 #[derive(Default)]
 pub struct CommandTracker {
     capturing: bool,
@@ -81,17 +80,21 @@ impl CommandTracker {
         done
     }
 
+    pub fn text(&mut self, bytes: &[u8]) {
+        if self.capturing { self.push(bytes); }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let out = &mut self.current.output;
-        out.extend_from_slice(bytes);
-        if out.len() > OUTPUT_CAP {
-            out.drain(..out.len() - OUTPUT_CAP);
-        }
+        let tail = &bytes[bytes.len().saturating_sub(OUTPUT_CAP)..];
+        let discard = (out.len() + tail.len()).saturating_sub(OUTPUT_CAP);
+        if discard > 0 { out.drain(..discard); }
+        out.extend_from_slice(tail);
     }
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(hay, needle)
 }
 
 /// Terminal output as plain text: escape sequences removed, `\r` progress-bar rewrites

@@ -70,16 +70,17 @@ clear pick. C++ only wins if you want Qt widgets or must embed into an existing 
 ## Architecture
 
 ```
- PTY reader thread (per tab)                     UI thread (winit event loop, idle = 0% CPU)
+ PTY reader thread (per pane)                    UI thread (winit event loop, idle = 0% CPU)
  ┌──────────────────────────┐   Wakeup event    ┌─────────────────────────────────────────┐
  │ read 64 KB → VT parser →  │ ────────────────▶ │ request_redraw (coalesced per frame)    │
- │ Term grid (under a mutex) │                   │ lock grid → build runs → shape (cached) │
+ │ Term grid (under a mutex) │                   │ copy changed rows → unlock → shape     │
  └──────────────────────────┘                   │ → instanced quads → 1 draw call/frame   │
                                                 └─────────────────────────────────────────┘
 ```
 
-- **Parsing off the UI thread**: output is parsed as it arrives; rendering just snapshots the
-  grid, so a flood of output never blocks input or redraws (vsync caps frame count).
+- **Parsing off the UI thread**: a reader parses output as it arrives. The renderer copies changed
+  rows and releases the grid lock before shaping text. A separate writer handles input and pastes.
+  Set `STECAK_STATS=1` to log frame timings, row cache use and time waiting for the grid lock.
 - **Rendering**: a 1 MB R8 glyph atlas plus one instanced draw per frame. Box-drawing and
   block characters are drawn as rects so lines join seamlessly.
 - **Text**: `swash` shapes runs of same-style cells with OpenType `calt`/`liga`, so
@@ -229,7 +230,7 @@ The image is decoded on a worker thread and resized to the window, so a 4K wallp
 - **Herdr agent strip:** while [Herdr](https://herdr.dev) runs in the tab, a row above the context bar shows each of its agents with its status, name and how full its context is, and the context bar follows the agent Herdr has focused.
 - **Agent tools setup (optional):** the first launch asks, once, about each of claude-mem and Herdr separately; the ones you say yes to install in a new tab, and Skip leaves them out. **Set up agent tools** in the palette does the same later.
 - **Paste images into agents:** ⌘V with an image (e.g. a screenshot) on the clipboard sends it to Claude Code or Codex.
-- **Sessions come back:** when you close the window, each pane's folder is saved, along with the exact Claude Code conversation running in it. At the next launch, every tab and split reopens with `claude --resume <that session>`. Codex panes resume their latest conversation in that folder. When you quit the agent, you're left at a shell. If Claude Code crashes (zsh), `claude --resume <that session>` is typed at the prompt for you: press Enter to carry on.
+- **Sessions come back:** with session restore enabled, Stećak saves the layout, pane folders and hidden agent panels every 30 seconds and on exit. It retains one previous session file for recovery. Claude Code and Codex resume the exact conversation when Stećak knows its ID. For Codex this includes sessions opened from the browser and identifiable open transcripts on macOS and Linux. Otherwise the agent resumes its latest conversation in that folder. When you quit the agent, you're left at a shell. If Claude Code crashes (zsh), `claude --resume <that session>` is typed at the prompt for you: press Enter to carry on.
 
 <p align="center"><img src="docs/img/context-breakdown.png" width="49%" alt="The context bar's hover breakdown: system prompt, tools, MCP, skills, messages, free space and the autocompact buffer"> <img src="docs/img/memories.png" width="49%" alt="Hovering the memory chip lists the project's newest claude-mem memories with type, title, age and summary"></p>
 

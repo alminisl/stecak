@@ -134,6 +134,9 @@ pub struct Renderer {
     instances: Vec<Instance>,
 
     text: Text,
+    // Low glyph IDs in the regular face cover most Latin terminal text.
+    // Index those directly and keep the sparse map for every other glyph.
+    regular_glyphs: Vec<Option<GlyphEntry>>,
     glyphs: HashMap<(u16, u16), GlyphEntry>,
     mask_packer: Packer,
     color_packer: Packer,
@@ -361,6 +364,7 @@ impl Renderer {
             instance_cap,
             instances: Vec::with_capacity(instance_cap),
             text,
+            regular_glyphs: vec![None; 256],
             glyphs: HashMap::new(),
             mask_packer: Packer::new(MASK_ATLAS),
             color_packer: Packer::new(COLOR_ATLAS),
@@ -429,6 +433,7 @@ impl Renderer {
     }
 
     fn reset_atlases(&mut self) {
+        self.regular_glyphs.fill(None);
         self.glyphs.clear();
         self.mask_packer = Packer::new(MASK_ATLAS);
         self.color_packer = Packer::new(COLOR_ATLAS);
@@ -583,18 +588,18 @@ impl Renderer {
         let (cw, ch) = (self.text.cell_w, self.text.cell_h);
         // Box drawing / block elements are drawn as rects so they join seamlessly across cells;
         // they become spaces for the shaper so the remaining columns stay aligned.
-        let mut shaped_cells: Vec<(char, u16)> = Vec::with_capacity(cells.len());
-        for &(c, col) in cells {
+        let mut shaped_cells = std::borrow::Cow::Borrowed(cells);
+        for (i, &(c, col)) in cells.iter().enumerate() {
+            if c.is_ascii() { continue; }
             let x = x0 + col as f32 * cw;
             if let Some(lines) = text::box_lines(c) {
                 self.box_drawing(lines, x, y, color);
-                shaped_cells.push((' ', col));
             } else if let Some((r, a)) = text::block(c) {
                 self.rect(x + r[0] * cw, y + r[1] * ch, (r[2] - r[0]) * cw, (r[3] - r[1]) * ch, [color[0], color[1], color[2], color[3] * a]);
-                shaped_cells.push((' ', col));
             } else {
-                shaped_cells.push((c, col));
+                continue;
             }
+            shaped_cells.to_mut()[i].0 = ' ';
         }
         if shaped_cells.iter().all(|(c, _)| *c == ' ') {
             return;
@@ -662,7 +667,12 @@ impl Renderer {
     }
 
     fn glyph_entry(&mut self, face: u16, glyph: u16) -> Option<GlyphEntry> {
-        if let Some(e) = self.glyphs.get(&(face, glyph)) {
+        let direct = face == text::REGULAR as u16 && (glyph as usize) < self.regular_glyphs.len();
+        if direct {
+            if let Some(entry) = self.regular_glyphs[glyph as usize] {
+                return Some(entry);
+            }
+        } else if let Some(e) = self.glyphs.get(&(face, glyph)) {
             return Some(*e);
         }
         let empty = GlyphEntry { x: 0, y: 0, w: 0, h: 0, left: 0.0, top: 0.0, color: false };
@@ -690,7 +700,11 @@ impl Renderer {
             }
             _ => empty,
         };
-        self.glyphs.insert((face, glyph), entry);
+        if direct {
+            self.regular_glyphs[glyph as usize] = Some(entry);
+        } else {
+            self.glyphs.insert((face, glyph), entry);
+        }
         Some(entry)
     }
 

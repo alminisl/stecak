@@ -1,6 +1,6 @@
 [package]
 name = "stecak"
-version = "0.2.34"
+version = "0.2.35"
 edition = "2024"
 description = "A fast, lightweight GPU terminal emulator"
 license = "MIT"
@@ -68,5 +68,4 @@ winresource = "0.1"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true

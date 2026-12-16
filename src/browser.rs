@@ -8,6 +8,7 @@ pub struct Browser {
     pub open: bool,
     pub query: String,
     pub selected: usize,
+    pub loading: bool,
     all: Vec<Session>,
 }
 
@@ -21,9 +22,22 @@ pub enum Key<'a> {
 }
 
 impl Browser {
-    /// Re-scan on every open so the list is current; reads only each file's first lines.
-    pub fn open(&mut self) {
-        *self = Browser { open: true, all: agents::list_sessions(300), ..Default::default() };
+    pub fn open(&mut self, proxy: winit::event_loop::EventLoopProxy<crate::pane::UserEvent>) {
+        self.open = true;
+        self.query.clear();
+        self.selected = 0;
+        if self.loading { return; }
+        let cached = self.all.clone();
+        self.loading = std::thread::Builder::new().name("session-scan".into()).spawn(move || {
+            let _ = proxy.send_event(crate::pane::UserEvent::Sessions(agents::list_sessions(300, &cached)));
+        }).map_err(|e| log::warn!("session scan: {e}")).is_ok();
+    }
+
+    pub fn refresh(&mut self, sessions: Vec<Session>) {
+        let selection = self.visible().get(self.selected).map(|s| (s.tool, s.id.clone()));
+        self.all = sessions;
+        self.loading = false;
+        self.selected = self.visible().iter().position(|s| selection.as_ref().is_some_and(|(tool, id)| *tool == s.tool && *id == s.id)).unwrap_or(0);
     }
 
     pub fn visible(&self) -> Vec<&Session> {

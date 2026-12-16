@@ -209,6 +209,7 @@ struct App {
 
     panes: HashMap<PaneId, Pane>,
     caches: HashMap<PaneId, PaneCache>,
+    snapshot: draw::Snapshot,
     tabs: Vec<Tab>,
     active: usize,
     next_id: PaneId,
@@ -300,11 +301,11 @@ struct App {
     mem_panel: Option<Rect>,
     mem_checked: Option<Instant>,
     breakdowns: HashMap<PathBuf, (Instant, Option<context::Breakdown>)>,
-    /// Claude Code's own busy/idle state per pane, re-read at most twice a second.
-    claude_busy: HashMap<PaneId, (Instant, Option<bool>)>,
-    /// The agent running in each pane, if any, re-checked at most twice a second: on Windows
-    /// the lookup snapshots every process (~13 ms), far too slow for every frame.
-    agent_names: HashMap<PaneId, (Instant, Option<String>)>,
+    /// Reuse status buffers and throttle process and session-file queries as a group.
+    agent_poll_at: Instant,
+    working: HashSet<PaneId>,
+    status_ids: Vec<PaneId>,
+    tab_status: Vec<(bool, bool)>,
     /// The macOS menu bar; must stay alive for the app's lifetime.
     #[cfg(target_os = "macos")]
     _menu: Option<muda::Menu>,
@@ -315,6 +316,8 @@ struct App {
     bg_gen: Arc<AtomicU64>,
     /// Set by PTY reader threads when they've sent a wakeup that hasn't been drawn yet.
     wakeup_pending: Arc<AtomicBool>,
+    checkpoint_at: Instant,
+    checkpoint: Option<std::thread::JoinHandle<()>>,
     last_frame: Instant,
     /// An output redraw held back until OUTPUT_FRAME after the last frame.
     redraw_at: Option<Instant>,
@@ -347,6 +350,7 @@ impl App {
             renderer: None,
             panes: HashMap::new(),
             caches: HashMap::new(),
+            snapshot: draw::Snapshot::default(),
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -411,11 +415,15 @@ impl App {
             mem_hover: false,
             mem_panel: None,
             breakdowns: HashMap::new(),
-            claude_busy: HashMap::new(),
-            agent_names: HashMap::new(),
+            agent_poll_at: Instant::now(),
+            working: HashSet::new(),
+            status_ids: Vec::new(),
+            tab_status: Vec::new(),
             animating: false,
             bg_gen: Arc::new(AtomicU64::new(0)),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
+            checkpoint_at: Instant::now() + Duration::from_secs(30),
+            checkpoint: None,
             last_frame: Instant::now(),
             redraw_at: None,
             dirty: true,
@@ -502,6 +510,7 @@ impl App {
         };
         match result {
             Ok(p) => {
+                self.agent_poll_at = Instant::now();
                 self.panes.insert(id, p);
                 Some(id)
             }
@@ -553,6 +562,8 @@ impl App {
             return;
         };
         self.panes.remove(&id);
+        self.working.remove(&id);
+        self.attention.remove(&id);
         self.caches.remove(&id);
         self.fail_dismissed.remove(&id);
         if self.tabs[ti].hidden_agent == Some(id) {
@@ -574,6 +585,8 @@ impl App {
             // The tab's last visible pane closed: its hidden agent goes with it.
             if let Some(hidden) = self.tabs.remove(ti).hidden_agent {
                 self.panes.remove(&hidden);
+                self.working.remove(&hidden);
+                self.attention.remove(&hidden);
                 self.caches.remove(&hidden);
             }
             if self.tabs.is_empty() {
@@ -974,7 +987,7 @@ impl App {
 
     fn paste_text(&self, text: &str) {
         if let Some(pane) = self.focused_pane() {
-            paste_into(pane, text);
+            paste_into(pane, text, false);
         }
     }
 
@@ -1198,15 +1211,7 @@ impl App {
 
     fn deliver(&mut self, id: PaneId, text: &str, submit: bool) {
         let Some(p) = self.panes.get(&id) else { return };
-        paste_into(p, text);
-        if submit {
-            // A separate keystroke a moment later, so the agent sees a paste and then Enter.
-            let proxy = self.proxy.clone();
-            let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
-                std::thread::sleep(Duration::from_millis(150));
-                let _ = proxy.send_event(UserEvent::Submit(id));
-            });
-        }
+        paste_into(p, text, submit);
     }
 
     /// The pane whose last command to explain: the focused one, unless that's the agent.
@@ -1370,8 +1375,11 @@ impl App {
                 if command.is_empty() {
                     self.ask.error = Some("The reply had no command in it".into());
                 } else {
-                    paste_into(p, &command);
-                    self.ask.open = false;
+                    if paste_into(p, &command, false) {
+                        self.ask.open = false;
+                    } else {
+                        self.ask.error = Some("Pane is busy or closed".into());
+                    }
                 }
             }
             Err(e) => self.ask.error = Some(e),
@@ -1436,28 +1444,53 @@ impl App {
         self.config_path.parent().unwrap_or(std::path::Path::new("."))
     }
 
-    fn save_session(&self) {
-        if !self.restoring_enabled() {
-            return;
-        }
+    fn session_snapshot(&self) -> restore::Saved {
         let tabs = self
             .tabs
             .iter()
             .map(|t| {
                 let mut ids = vec![];
                 t.root.leaves(&mut ids);
-                restore::SavedTab { root: self.saved_node(&t.root), focus: ids.iter().position(|&id| id == t.focus).unwrap_or(0), name: t.name.clone(), color: t.color }
+                restore::SavedTab {
+                    root: self.saved_node(&t.root),
+                    hidden_agent: t.hidden_agent.map(|id| self.saved_node(&Node::Leaf(id))),
+                    focus: ids.iter().position(|&id| id == t.focus).unwrap_or(0),
+                    name: t.name.clone(),
+                    color: t.color,
+                }
             })
             .collect();
-        restore::save(&restore::Saved { active: self.active, tabs }, self.config_dir());
+        restore::Saved { active: self.active, tabs }
+    }
+
+    fn checkpoint_session(&mut self) {
+        if self.checkpoint.as_ref().is_some_and(|job| !job.is_finished()) { return; }
+        let saved = self.session_snapshot();
+        let dir = self.config_dir().to_owned();
+        self.checkpoint = std::thread::Builder::new().name("session-save".into())
+            .spawn(move || restore::save(&saved, &dir)).map_err(|e| log::warn!("checkpoint: {e}")).ok();
+    }
+
+    fn save_session(&mut self) {
+        // Never allow an older checkpoint to overwrite the final state.
+        if let Some(job) = self.checkpoint.take() { let _ = job.join(); }
+        if self.restoring_enabled() {
+            restore::save(&self.session_snapshot(), self.config_dir());
+        }
     }
 
     fn saved_node(&self, node: &Node) -> restore::SavedNode {
         match node {
             Node::Leaf(id) => {
                 let Some(p) = self.panes.get(id) else { return restore::SavedNode::Pane { cwd: None, command: None, shell: None } };
-                let command = p.foreground_process().and_then(|name| {
-                    let session = p.foreground_pid().and_then(agents::claude_session_id);
+                let command = p.foreground().and_then(|(pid, name)| {
+                    let session = if name.to_ascii_lowercase().contains("codex") {
+                        p.codex_session(pid)
+                    } else if name.to_ascii_lowercase().contains("claude") {
+                        agents::claude_session_id(pid)
+                    } else {
+                        None
+                    };
                     restore::resume_command(&name, session.as_deref())
                 });
                 restore::SavedNode::Pane { cwd: p.cwd(), command, shell: Some(p.shell.clone()).filter(|s| !s.program.is_empty()) }
@@ -1476,7 +1509,11 @@ impl App {
                 let mut ids = vec![];
                 root.leaves(&mut ids);
                 let focus = ids.get(t.focus).copied().unwrap_or(ids[0]);
-                self.tabs.push(Tab { name: t.name, color: t.color, ..Tab::new(root, focus) });
+                let hidden_agent = match t.hidden_agent {
+                    Some(restore::SavedNode::Pane { cwd, command, shell }) => self.spawn_pane(command.as_deref(), cwd.or_else(dirs::home_dir), shell),
+                    _ => None,
+                };
+                self.tabs.push(Tab { name: t.name, color: t.color, hidden_agent, ..Tab::new(root, focus) });
             }
         }
         if self.tabs.is_empty() {
@@ -1528,7 +1565,7 @@ impl App {
             }
             Action::ToggleAgent => self.toggle_agent(),
             Action::Sessions => {
-                self.sessions.open();
+                self.sessions.open(self.proxy.clone());
                 self.mark_dirty();
             }
             Action::Palette => self.open_palette(),
@@ -2050,7 +2087,7 @@ impl App {
             }
             "settings" => self.handle_action(Action::OpenSettings, event_loop),
             "sessions" => {
-                self.sessions.open();
+                self.sessions.open(self.proxy.clone());
                 self.sessions.query = arg.to_string();
             }
             "help" => self.help_open = true,
@@ -2086,7 +2123,6 @@ impl App {
             }
             "explain" => self.explain_last_error(),
             "quit" => {
-                self.save_session();
                 event_loop.exit();
             }
             // Log what's on screen, for scripted tests that can't take screenshots.
@@ -2109,8 +2145,8 @@ impl App {
                 if self.ask.open {
                     log::info!("dump ask: busy={} error={:?}", self.ask.busy, self.ask.error);
                 }
-                let statuses = self.statuses();
-                log::info!("dump tabs: active={} statuses={statuses:?}", self.active);
+                self.refresh_statuses();
+                log::info!("dump tabs: active={} statuses={:?}", self.active, self.tab_status);
                 if let Some(c) = &self.context {
                     let b = self.breakdowns.get(&c.cwd).and_then(|b| b.1.as_ref());
                     let rows = self.focused_id().and_then(|id| self.panes.get(&id)).map(|p| p.term.lock().screen_lines());
@@ -2647,21 +2683,19 @@ impl App {
 
         // Tab status for agents: working (recent output from claude/codex) or waiting on you.
         let now = pane::now_ms();
-        if self.focused {
-            if let Some(t) = self.tabs.get(self.active) {
-                let mut ids = vec![];
-                t.root.leaves(&mut ids);
-                ids.iter().for_each(|id| {
-                    self.attention.remove(id);
-                });
-            }
-        }
-        let statuses = self.statuses();
-        self.animating = statuses.iter().any(|s| s.0) || self.ask.busy;
+        self.refresh_statuses();
+        self.animating = !self.working.is_empty() || self.ask.busy;
 
         // Frame skipping: only panes on screen matter. Output in background tabs (or nothing
         // at all) costs no CPU rendering and no GPU work.
-        let fresh = geoms.iter().filter_map(|g| self.panes.get(&g.id)).fold(false, |acc, p| p.fresh.swap(false, Ordering::AcqRel) | acc);
+        let mut fresh = false;
+        let mut search_fresh = false;
+        for g in &geoms {
+            if self.panes.get(&g.id).is_some_and(|p| p.fresh.swap(false, Ordering::AcqRel)) {
+                fresh = true;
+                search_fresh |= self.search.pane == g.id;
+            }
+        }
         if !fresh && !self.dirty {
             self.stats.skipped += 1;
             if self.stats.enabled && self.stats.since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
@@ -2698,31 +2732,36 @@ impl App {
         let hover = self.hover_url.as_ref().map(|h| (h.0, (h.1, h.2, h.3)));
         for g in &geoms {
             let Some(p) = panes.get(&g.id) else { continue };
+            let lock_start = self.stats.enabled.then(Instant::now);
             let mut term = p.term.lock();
+            if let Some(start) = lock_start { stats.grid_wait += start.elapsed(); }
             let searching = search.open && search.pane == g.id;
-            let matches = if searching { search.visible_matches(&term) } else { Vec::new() };
+            if searching && search.update_matches(&term, search_fresh) {
+                self.search_gen += 1;
+            }
             let hl = Highlights {
-                matches: &matches,
+                matches: if searching { &search.matches } else { &[] },
                 current: if searching { search.current.as_ref() } else { None },
                 hover: hover.filter(|h| h.0 == g.id).map(|h| h.1),
                 bosancica: config.bosancica.enabled,
             };
             let cache = caches.entry(g.id).or_default();
-            let s = draw::draw_pane(r, &mut term, cache, theme, g.gx, g.gy, self.theme_gen, self.search_gen, &hl);
-            stats.rows_built += s.rows_built;
-            stats.rows_cached += s.rows_cached;
+            let colors = draw::snapshot(&mut self.snapshot, r, &mut term, cache, g.gx, g.gy, self.theme_gen, if searching { self.search_gen } else { 0 }, &hl);
             let is_focus = Some(g.id) == focus;
-            {
-                let images = p.images.lock();
-                if !images.is_empty() {
-                    sixel::draw(r, &term, &images, g.gx, g.gy, g.cols, g.rows);
-                }
-            }
-            if !(self.focused && is_focus && !cursor_on) {
-                draw::draw_cursor(r, &term, theme, g.gx, g.gy, self.focused && is_focus);
-            }
+            let cursor = if self.focused && is_focus && !cursor_on { None } else { draw::cursor(&term) };
+            let anchors = if p.images.lock().is_empty() { Vec::new() } else { sixel::anchors(&term, g.cols, g.rows) };
             let (offset, history) = (term.grid().display_offset() as f32, term.grid().history_size() as f32);
             drop(term);
+
+            let s = draw::draw_pane(r, &self.snapshot, cache, theme, &colors, g.gx, g.gy, &hl);
+            stats.rows_built += s.rows_built;
+            stats.rows_cached += s.rows_cached;
+            if !anchors.is_empty() {
+                sixel::draw(r, &anchors, &p.images.lock(), g.gx, g.gy, g.cols, g.rows);
+            }
+            if let Some(cursor) = cursor {
+                draw::draw_cursor(r, cursor, &colors, theme, g.gx, g.gy, self.focused && is_focus);
+            }
             if offset > 0.0 {
                 // Scrolled back: a thin thumb on the right edge shows where in the history this is.
                 let h = (g.rect.h * g.rows as f32 / (history + g.rows as f32)).max(r.cell().1);
@@ -2842,7 +2881,7 @@ impl App {
                 };
                 let title = if tab.zoomed { format!("{title} ⤢") } else { title };
                 let label = if n.len() > 1 { format!("{}  {}  [{}]", i + 1, title, n.len()) } else { format!("{}  {}", i + 1, title) };
-                let (working, waiting) = statuses.get(i).copied().unwrap_or_default();
+                let (working, waiting) = self.tab_status.get(i).copied().unwrap_or_default();
                 let amber = rgba(theme.palette[3], 1.0);
                 let mut lx = x + cw;
                 if waiting {
@@ -2957,52 +2996,41 @@ impl App {
     /// Per tab: an agent is working, and one is waiting on you. Claude Code says whether it's
     /// busy; other agents count as working while they print (idle Claude Code also redraws
     /// now and then, e.g. its status line, so output alone would flicker the animation).
-    fn statuses(&mut self) -> Vec<(bool, bool)> {
-        let now = pane::now_ms();
-        let mut ids = vec![];
-        for t in &self.tabs {
-            t.root.leaves(&mut ids);
-        }
-        self.claude_busy.retain(|id, _| self.panes.contains_key(id));
-        self.agent_names.retain(|id, _| self.panes.contains_key(id));
-        let mut working = HashSet::new();
-        for id in ids {
-            let Some(p) = self.panes.get(&id) else { continue };
-            let name = match self.agent_names.get(&id) {
-                Some((t, name)) if t.elapsed() < Duration::from_millis(500) => name.clone(),
-                _ => {
-                    let name = p.foreground_process().filter(|n| agents::is_agent(n));
-                    self.agent_names.insert(id, (Instant::now(), name.clone()));
-                    name
-                }
-            };
-            let Some(name) = name else { continue };
-            let printing = now.saturating_sub(p.last_output.load(Ordering::Acquire)) < 1500;
-            let busy = if name.contains("claude") {
-                let busy = match self.claude_busy.get(&id) {
-                    Some(&(t, busy)) if t.elapsed() < Duration::from_millis(500) => busy,
-                    _ => {
-                        let busy = p.foreground_pid().and_then(agents::claude_busy);
-                        self.claude_busy.insert(id, (Instant::now(), busy));
-                        busy
-                    }
+    fn refresh_statuses(&mut self) {
+        let now = Instant::now();
+        if now >= self.agent_poll_at {
+            self.agent_poll_at = now + Duration::from_millis(if self.focused && !self.occluded { 500 } else { 2000 });
+            self.working.clear();
+            let ms = pane::now_ms();
+            for (&id, p) in &self.panes {
+                let Some((pid, name)) = p.foreground().filter(|(_, n)| agents::is_agent(n)) else { continue };
+                let busy = if name.contains("claude") {
+                    agents::claude_busy(pid)
+                } else {
+                    None
                 };
-                busy.unwrap_or(printing)
-            } else {
-                printing
-            };
-            if busy {
-                working.insert(id);
+                if busy.unwrap_or_else(|| ms.saturating_sub(p.last_output.load(Ordering::Acquire)) < 1500) {
+                    self.working.insert(id);
+                }
             }
         }
-        self.tabs
-            .iter()
-            .map(|t| {
-                let mut ids = vec![];
-                t.root.leaves(&mut ids);
-                (ids.iter().any(|id| working.contains(id)), ids.iter().any(|id| self.attention.contains(id)))
-            })
-            .collect()
+        let mut changed = self.tab_status.len() != self.tabs.len();
+        self.tab_status.resize(self.tabs.len(), (false, false));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            self.status_ids.clear();
+            tab.root.leaves(&mut self.status_ids);
+            if self.focused && i == self.active {
+                for id in &self.status_ids { self.attention.remove(id); }
+            }
+            self.status_ids.extend(tab.hidden_agent);
+            let status = (
+                self.status_ids.iter().any(|id| self.working.contains(id)),
+                self.status_ids.iter().any(|id| self.attention.contains(id)),
+            );
+            changed |= self.tab_status[i] != status;
+            self.tab_status[i] = status;
+        }
+        self.dirty |= changed;
     }
 
     fn record_stats(&mut self, build: Duration, present: Duration, rows: DrawStats) {
@@ -3015,6 +3043,7 @@ impl App {
         s.present += present;
         s.rows.rows_built += rows.rows_built;
         s.rows.rows_cached += rows.rows_cached;
+        s.rows.grid_wait += rows.grid_wait;
         let since = *s.since.get_or_insert_with(Instant::now);
         if since.elapsed() >= Duration::from_secs(2) {
             self.flush_stats();
@@ -3029,14 +3058,15 @@ impl App {
         let n = s.frames.max(1);
         let secs = s.since.map_or(0.0, |t| t.elapsed().as_secs_f32());
         log::info!(
-            "{:.1}s: frames {} (skipped {}), build avg {:?}, present avg {:?}, rows rebuilt {} / cached {}",
+            "{:.1}s: frames {} (skipped {}), build avg {:?}, present avg {:?}, rows rebuilt {} / cached {}, grid lock wait avg {:?}",
             secs,
             s.frames,
             s.skipped,
             s.build / n,
             s.present / n,
             s.rows.rows_built,
-            s.rows.rows_cached
+            s.rows.rows_cached,
+            s.rows.grid_wait / n
         );
         *s = Stats { enabled: true, since: Some(Instant::now()), ..Default::default() };
     }
@@ -3160,7 +3190,7 @@ fn draw_sessions(r: &mut Renderer, theme: &Theme, b: &browser::Browser) -> (Rect
     let pad = 2.0 * cw;
     let dy = ((lh - ch) / 2.0).round();
     let items = b.visible();
-    r.text("Sessions", x + pad, y + dy + lh * 0.2, x + w - pad, rgba(theme.fg, 1.0));
+    r.text(if b.loading { "Sessions · refreshing…" } else { "Sessions" }, x + pad, y + dy + lh * 0.2, x + w - pad, rgba(theme.fg, 1.0));
     let count = format!("{} · ⏎ resume · esc", items.len());
     let cx = x + w - pad - count.chars().count() as f32 * cw;
     r.text(&count, cx, y + dy + lh * 0.2, x + w - pad, rgba(theme.fg, 0.5));
@@ -3171,7 +3201,7 @@ fn draw_sessions(r: &mut Renderer, theme: &Theme, b: &browser::Browser) -> (Rect
     let rows = (((y + h - lh * 0.4) - y0) / lh).floor().max(1.0) as usize;
     let first = b.selected.saturating_sub(rows - 1);
     let right_cols = 44.0;
-    if items.is_empty() {
+    if items.is_empty() && !b.loading {
         r.text("No Claude Code or Codex sessions found", x + pad, y0 + dy, x + w - pad, rgba(theme.fg, 0.5));
     }
     for (i, s) in items.iter().enumerate().skip(first).take(rows) {
@@ -3202,13 +3232,13 @@ fn paste_needs_confirm(text: &str) -> bool {
     text.trim_end_matches(['\r', '\n']).contains('\n') || text.len() > 5 * 1024
 }
 
-fn paste_into(pane: &Pane, text: &str) {
+fn paste_into(pane: &Pane, text: &str, submit: bool) -> bool {
     let text = text.replace("\r\n", "\r").replace('\n', "\r");
     let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
     if bracketed {
-        pane.write(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).as_bytes());
+        pane.write_owned(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes(), submit)
     } else {
-        pane.write(text.as_bytes());
+        pane.write_owned(text.into_bytes(), submit)
     }
 }
 
@@ -3625,6 +3655,13 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Instant::now();
         let mut wake: Option<Instant> = None;
         let mut at = |t: Instant| wake = Some(wake.map_or(t, |w| w.min(t)));
+        if self.restoring_enabled() && !self.tabs.is_empty() {
+            if now >= self.checkpoint_at {
+                self.checkpoint_at = now + Duration::from_secs(30);
+                self.checkpoint_session();
+            }
+            at(self.checkpoint_at);
+        }
         if !self.occluded {
             if self.animating {
                 at(now + Duration::from_millis(66));
@@ -3805,6 +3842,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Sessions(items) => {
+                self.sessions.refresh(items);
+                if self.sessions.open { self.mark_dirty(); }
+            }
             UserEvent::Wakeup => {
                 let due = self.last_frame + OUTPUT_FRAME;
                 if Instant::now() < due {
@@ -3858,12 +3899,6 @@ impl ApplicationHandler<UserEvent> for App {
                     self.deliver(id, &text, submit);
                 }
             }
-            UserEvent::Submit(id) => {
-                if let Some(p) = self.panes.get(&id) {
-                    p.write(b"\r");
-                }
-            }
-
             UserEvent::Ci(cwd, status) => {
                 if self.ci.cwd.as_ref() != Some(&cwd) {
                     return;
@@ -3923,7 +3958,6 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.save_session();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -4170,7 +4204,7 @@ fn watch_config(path: PathBuf, proxy: EventLoopProxy<UserEvent>) {
 }
 
 /// Log to stderr, and on Windows (no console) to `stecak.log` next to the config, so a crash
-/// leaves a reason behind. Panics are logged too: release builds abort on panic, silently.
+/// leaves a reason behind. Panics are logged before unwinding.
 fn init_logging(config_path: &std::path::Path) {
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("stecak=info"));
     #[cfg(target_os = "windows")]

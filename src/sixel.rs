@@ -503,15 +503,12 @@ pub fn place(store: &mut Store, mut img: Image, term: &Term<Listener>, cell: (u1
     s
 }
 
-/// Draw the images whose marker cells are on screen, clipped to the pane's grid.
-#[allow(clippy::too_many_arguments)]
-pub fn draw(r: &mut Renderer, term: &Term<Listener>, store: &Store, gx: f32, gy: f32, cols: usize, rows: usize) {
-    let (cw, ch) = r.cell();
+/// Capture visible image anchors before releasing the grid lock.
+pub fn anchors(term: &Term<Listener>, cols: usize, rows: usize) -> Vec<(u64, usize, i32)> {
     let offset = term.grid().display_offset() as i32;
     let rows = rows.min(term.screen_lines());
     let cols = cols.min(term.columns());
-    let (clip_x, clip_y) = (gx + cols as f32 * cw, gy + rows as f32 * ch);
-    let mut drawn: Vec<u64> = Vec::new();
+    let mut drawn = Vec::new();
     for screen_row in 0..rows {
         let row = &term.grid()[Line(screen_row as i32 - offset)];
         for c in 0..cols {
@@ -522,23 +519,31 @@ pub fn draw(r: &mut Renderer, term: &Term<Listener>, store: &Store, gx: f32, gy:
             let Some(link) = cell.hyperlink() else { continue };
             let Some((id, img_row)) = link.uri().strip_prefix(MARKER).and_then(|m| m.split_once(':')) else { continue };
             let (Ok(id), Ok(img_row)) = (id.parse::<u64>(), img_row.parse::<i32>()) else { continue };
-            if drawn.contains(&id) {
+            if drawn.iter().any(|&(other, _, _)| other == id) {
                 continue;
             }
-            drawn.push(id);
-            let Some(img) = store.get(id) else { continue };
-            let scale = ch / img.cell_h;
-            let (x, y) = (gx + c as f32 * cw, gy + (screen_row as i32 - img_row) as f32 * ch);
-            let (w, h) = (img.w as f32 * scale, img.h as f32 * scale);
-            // Visible part, as fractions of the image.
-            let (x0, y0) = (x.max(gx), y.max(gy));
-            let (x1, y1) = ((x + w).min(clip_x), (y + h).min(clip_y));
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let frac = [(x0 - x) / w, (y0 - y) / h, (x1 - x0) / w, (y1 - y0) / h];
-            r.sixel(id, &img.rgba, img.w, img.h, [x0, y0, x1 - x0, y1 - y0], frac);
+            drawn.push((id, c, screen_row as i32 - img_row));
         }
+    }
+    drawn
+}
+
+pub fn draw(r: &mut Renderer, anchors: &[(u64, usize, i32)], store: &Store, gx: f32, gy: f32, cols: usize, rows: usize) {
+    let (cw, ch) = r.cell();
+    let (clip_x, clip_y) = (gx + cols as f32 * cw, gy + rows as f32 * ch);
+    for &(id, c, row) in anchors {
+        let Some(img) = store.get(id) else { continue };
+        let scale = ch / img.cell_h;
+        let (x, y) = (gx + c as f32 * cw, gy + row as f32 * ch);
+        let (w, h) = (img.w as f32 * scale, img.h as f32 * scale);
+        // Visible part, as fractions of the image.
+        let (x0, y0) = (x.max(gx), y.max(gy));
+        let (x1, y1) = ((x + w).min(clip_x), (y + h).min(clip_y));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let frac = [(x0 - x) / w, (y0 - y) / h, (x1 - x0) / w, (y1 - y0) / h];
+        r.sixel(id, &img.rgba, img.w, img.h, [x0, y0, x1 - x0, y1 - y0], frac);
     }
 }
 

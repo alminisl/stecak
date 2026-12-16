@@ -1,7 +1,7 @@
 //! Restore tabs on relaunch: the tab/split layout and each pane's folder are saved when the
 //! window closes and reopened at the next launch. Panes running Claude Code or Codex come
-//! back in the exact conversation they had open (Claude Code), or the latest one in that
-//! folder (Codex), and drop to a shell when you quit the agent.
+//! back in the exact conversation when known, or the latest one in that folder,
+//! and drop to a shell when you quit the agent.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,8 @@ pub struct SavedTab {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_agent: Option<SavedNode>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -52,21 +54,29 @@ impl SavedNode {
     }
 }
 
-/// The command that brings a pane's agent back: its exact Claude Code session when known,
+/// The command that brings a pane's agent back: its exact session when known,
 /// else the latest conversation in the folder; then a shell once you quit the agent.
-pub fn resume_command(process: &str, claude_session: Option<&str>) -> Option<String> {
+pub fn resume_command(process: &str, session: Option<&str>) -> Option<String> {
+    let session = session.filter(|id| valid_id(id));
     let p = process.to_lowercase();
     let agent = if p.contains("claude") {
-        match claude_session {
+        match session {
             Some(id) => format!("claude --resume {id}"),
             None => "claude --continue".into(),
         }
     } else if p.contains("codex") {
-        "codex resume --last".into()
+        match session {
+            Some(id) => format!("codex resume {id}"),
+            None => "codex resume --last".into(),
+        }
     } else {
         return None;
     };
     Some(crate::shell::then_shell(&agent))
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 /// Kept next to the config file (`~/.config/stecak/session.json`).
@@ -75,25 +85,44 @@ fn path(config_dir: &Path) -> PathBuf {
 }
 
 pub fn load(config_dir: &Path) -> Option<Saved> {
-    let text = std::fs::read_to_string(path(config_dir)).ok()?;
-    serde_json::from_str(&text).map_err(|e| log::warn!("ignoring saved session: {e}")).ok()
+    let primary = path(config_dir);
+    [primary.clone(), primary.with_extension("json.bak")].into_iter().find_map(|file| {
+        let text = std::fs::read(file).ok()?;
+        serde_json::from_slice(&text).map_err(|e| log::warn!("ignoring saved session: {e}")).ok()
+    })
 }
 
-/// Save the session; no tabs (you closed them all) removes it, so the next launch starts fresh.
 pub fn save(saved: &Saved, config_dir: &Path) {
-    let path = path(config_dir);
-    if saved.tabs.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        return;
-    }
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| serde_json::to_string(saved).map_err(std::io::Error::other))
-        .and_then(|text| std::fs::write(&path, text));
-    if let Err(e) = result {
+    if let Err(e) = persist(saved, config_dir) {
         log::warn!("could not save session: {e}");
     }
+}
+
+fn persist(saved: &Saved, config_dir: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use crate::config::atomic_write;
+
+    let path = path(config_dir);
+    let backup = path.with_extension("json.bak");
+    if saved.tabs.is_empty() {
+        for file in [backup, path] {
+            match fs::remove_file(file) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(config_dir)?;
+    let next = serde_json::to_vec(saved)?;
+    if let Ok(previous) = fs::read(&path) {
+        if previous == next { return Ok(()); }
+        if serde_json::from_slice::<Saved>(&previous).is_ok() {
+            atomic_write(&backup, &previous)?;
+        }
+    }
+    atomic_write(&path, &next)
 }
 
 #[cfg(test)]
@@ -114,6 +143,7 @@ mod tests {
                 focus: 1,
                 name: Some("build".into()),
                 color: Some(2),
+                hidden_agent: None,
             }],
         };
         let text = serde_json::to_string(&s).unwrap();

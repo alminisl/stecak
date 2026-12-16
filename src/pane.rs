@@ -23,6 +23,7 @@ pub type PaneId = u64;
 
 #[derive(Debug)]
 pub enum UserEvent {
+    Sessions(Vec<crate::agents::Session>),
     /// New PTY output was parsed; redraw.
     Wakeup,
     /// A screen reader connected, asked for something, or went away.
@@ -50,8 +51,6 @@ pub enum UserEvent {
     AiReply(PaneId, u64, Result<String, String>),
     /// An agent started in a new split has settled: deliver the text waiting for it.
     AgentReady(PaneId),
-    /// Press Enter in a pane (after pasting a prompt into an agent).
-    Submit(PaneId),
     /// `/context` finished for a folder (None if it failed).
     ContextBreakdown(std::path::PathBuf, Option<crate::context::Breakdown>),
     /// CI status for a folder's repo (None: not a GitHub/GitLab repo, or the request failed).
@@ -79,7 +78,25 @@ impl Dimensions for GridSize {
     }
 }
 
-type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+/// Keep terminal replies and keyboard input ordered. A full queue must never
+/// block the reader while it holds the grid lock, even if the child stops reading.
+struct Input {
+    bytes: Vec<u8>,
+    submit: bool,
+}
+
+// Only the reader owns the input channel. Pane and Listener can enqueue
+// input, but keeping either alive past EOF must not keep the writer alive.
+type Writer = std::sync::Weak<std::sync::mpsc::SyncSender<Input>>;
+
+fn queue(writer: &Writer, bytes: Vec<u8>, submit: bool) -> bool {
+    let Some(writer) = writer.upgrade() else { return false };
+    if let Err(e) = writer.try_send(Input { bytes, submit }) {
+        log::warn!("could not queue PTY input: {e}");
+        return false;
+    }
+    true
+}
 
 /// Receives events emitted by the terminal state machine (title changes, replies to queries…).
 impl From<accesskit_winit::Event> for UserEvent {
@@ -103,14 +120,14 @@ impl EventListener for Listener {
             // Primary device attributes: add 4 (sixel graphics), which apps like chafa,
             // yazi and img2sixel check before sending images.
             TermEvent::PtyWrite(s) if s == "\x1b[?6c" => {
-                let _ = self.writer.lock().write_all(b"\x1b[?62;4;22c");
+                queue(&self.writer, b"\x1b[?62;4;22c".to_vec(), false);
             }
             TermEvent::PtyWrite(s) => {
-                let _ = self.writer.lock().write_all(s.as_bytes());
+                queue(&self.writer, s.into_bytes(), false);
             }
             TermEvent::TextAreaSizeRequest(f) => {
                 let s = f(*self.size.lock());
-                let _ = self.writer.lock().write_all(s.as_bytes());
+                queue(&self.writer, s.into_bytes(), false);
             }
             TermEvent::Title(t) => *self.title.lock() = t,
             TermEvent::Bell => self.bell.store(true, Ordering::Release),
@@ -123,11 +140,68 @@ impl EventListener for Listener {
             }
             TermEvent::ClipboardLoad(_, format) => {
                 if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                    let _ = self.writer.lock().write_all(format(&text).as_bytes());
+                    queue(&self.writer, format(&text).into_bytes(), false);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Notify the UI on both EOF and a reader panic. Unwinding drops the
+/// reader's locks and parser before the UI removes the affected pane.
+struct ReaderExit(PaneId, EventLoopProxy<UserEvent>);
+
+impl Drop for ReaderExit {
+    fn drop(&mut self) {
+        let _ = self.1.send_event(UserEvent::Exited(self.0));
+    }
+}
+
+/// Only the shell-integration observers need framing. The VT parser gets the
+/// original bytes immediately. Retain at most one incomplete OSC between reads.
+#[derive(Default)]
+struct OscStream {
+    pending: Vec<u8>,
+}
+
+impl OscStream {
+    fn feed(&mut self, input: &[u8], mut emit: impl FnMut(&[u8], bool)) {
+        let mut joined;
+        let mut bytes = if self.pending.is_empty() {
+            input
+        } else {
+            joined = std::mem::take(&mut self.pending);
+            joined.extend_from_slice(input);
+            &joined
+        };
+        while let Some(i) = memchr::memmem::find(bytes, b"\x1b]") {
+            if i > 0 { emit(&bytes[..i], false); }
+            bytes = &bytes[i..];
+            let Some(pos) = memchr::memchr2(7, 27, &bytes[2..]) else { break };
+            let end = pos + 2;
+            if bytes[end] == 27 && end + 1 == bytes.len() { break; }
+            let len = if bytes[end] == 7 {
+                end + 1
+            } else if bytes[end + 1] == b'\\' {
+                end + 2
+            } else {
+                // A new escape cancels a malformed sequence.
+                emit(&bytes[..end], false);
+                bytes = &bytes[end..];
+                continue;
+            };
+            emit(&bytes[..len], true);
+            bytes = &bytes[len..];
+        }
+        let keep = if bytes.starts_with(b"\x1b]") && bytes.len() <= 65536 {
+            bytes.len()
+        } else {
+            usize::from(bytes.last() == Some(&27))
+        };
+        let (text, pending) = bytes.split_at(bytes.len() - keep);
+        if !text.is_empty() { emit(text, false); }
+        self.pending.extend_from_slice(pending);
     }
 }
 
@@ -150,6 +224,9 @@ pub struct Pane {
     last_size: (usize, usize),
     /// The shell (profile) this pane was started with; splits and session restore reuse it.
     pub shell: crate::config::ShellConfig,
+    /// Exact Codex resume requested by the session browser or saved layout.
+    codex_resume: Option<String>,
+    codex_pid: std::cell::Cell<Option<i32>>,
     /// Sixel images shown in this pane (decoded by the reader thread).
     pub images: Arc<Mutex<crate::sixel::Store>>,
 }
@@ -213,8 +290,28 @@ impl Pane {
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
 
-        let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
-        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let mut output = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (sender, pending) = std::sync::mpsc::sync_channel::<Input>(1024);
+        let sender = Arc::new(sender);
+        let writer = Arc::downgrade(&sender);
+        let alive = writer.clone();
+        let writer_thread = std::thread::Builder::new().name(format!("pty-writer-{id}")).stack_size(128 * 1024).spawn(move || {
+            for Input { bytes, submit } in pending {
+                if alive.strong_count() == 0 { break; }
+                if let Err(e) = output.write_all(&bytes).and_then(|_| output.flush()) {
+                    log::warn!("pane {id} write failed: {e}");
+                    break;
+                }
+                // The delay starts after the full paste reached the PTY, even under
+                // backpressure. Never send Enter after a failed or partial write.
+                if submit {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    if alive.strong_count() == 0 { break; }
+                    if output.write_all(b"\r").and_then(|_| output.flush()).is_err() { break; }
+                }
+            }
+        }).map_err(|e| e.to_string())?;
+        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
 
         let title = Arc::new(Mutex::new(String::new()));
         let window_size = Arc::new(Mutex::new(WindowSize {
@@ -245,8 +342,11 @@ impl Pane {
             .name(format!("pty-reader-{id}"))
             .stack_size(256 * 1024)
             .spawn(move || {
+                let _exit = ReaderExit(id, proxy.clone());
+                let mut reader = reader;
                 let mut parser: Processor = Processor::new();
                 let mut sixel = crate::sixel::Splitter::default();
+                let mut osc = OscStream::default();
                 let mut tracker = crate::ai::CommandTracker::default();
                 let mut buf = vec![0u8; 1 << 16];
                 loop {
@@ -264,15 +364,21 @@ impl Pane {
                             });
                             fresh_reader.store(true, Ordering::Release);
                             last_output_reader.store(now_ms(), Ordering::Release);
-                            if let Some(record) = tracker.feed(&buf[..n]) {
-                                *last_command_reader.lock() = Some(record);
-                            }
-                            if let Some(dir) = crate::agents::reported_cwd(&buf[..n]) {
-                                *reported_cwd_reader.lock() = Some(dir);
-                            }
-                            for msg in crate::agents::notifications(&buf[..n]) {
-                                let _ = proxy.send_event(UserEvent::Notify(id, Some(msg)));
-                            }
+                            osc.feed(&buf[..n], |part, is_osc| {
+                                if !is_osc {
+                                    tracker.text(part);
+                                    return;
+                                }
+                                if let Some(record) = tracker.feed(part) {
+                                    *last_command_reader.lock() = Some(record);
+                                }
+                                if let Some(dir) = crate::agents::reported_cwd(part) {
+                                    *reported_cwd_reader.lock() = Some(dir);
+                                }
+                                for msg in crate::agents::notifications(part) {
+                                    let _ = proxy.send_event(UserEvent::Notify(id, Some(msg)));
+                                }
+                            });
                             if bell.swap(false, Ordering::AcqRel) {
                                 let _ = proxy.send_event(UserEvent::Notify(id, None));
                             }
@@ -284,17 +390,26 @@ impl Pane {
                         }
                     }
                 }
-                let _ = proxy.send_event(UserEvent::Exited(id));
+                // On macOS, opening another PTY can race the last master close
+                // (ENXIO). Retire both clones before ReaderExit notifies the UI.
+                // Only this background thread waits, never the event loop.
+                drop(reader);
+                drop(sender);
+                let _ = writer_thread.join();
             })
             .map_err(|e| e.to_string())?;
 
-        Ok(Self { term, fresh, last_output, title, last_command, reported_cwd, writer, master: pair.master, window_size, child, last_size, shell: config.shell.clone(), images })
+        let codex_resume = command.and_then(|cmd| cmd.strip_prefix("codex resume "))
+            .and_then(|rest| rest.split(';').next()).filter(|id| crate::restore::valid_id(id)).map(str::to_owned);
+        Ok(Self { codex_resume, codex_pid: std::cell::Cell::new(None), term, fresh, last_output, title, last_command, reported_cwd, writer, master: pair.master, window_size, child, last_size, shell: config.shell.clone(), images })
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        let mut w = self.writer.lock();
-        let _ = w.write_all(bytes);
-        let _ = w.flush();
+        self.write_owned(bytes.to_vec(), false);
+    }
+
+    pub fn write_owned(&self, bytes: Vec<u8>, submit: bool) -> bool {
+        queue(&self.writer, bytes, submit)
     }
 
     pub fn resize(&mut self, size: GridSize, cell_w: u16, cell_h: u16) {
@@ -329,24 +444,32 @@ impl Pane {
         self.fresh.store(true, Ordering::Release);
     }
 
-    /// Name of the pane's foreground process (e.g. "claude" while an agent runs).
-    pub fn foreground_process(&self) -> Option<String> {
+    pub fn foreground(&self) -> Option<(i32, String)> {
         #[cfg(unix)]
-        return self.master.process_group_leader().map(crate::agents::foreground_job).and_then(crate::agents::process_name);
+        let job = crate::agents::foreground(self.master.process_group_leader()?)?;
         #[cfg(windows)]
-        return crate::agents::foreground(self.child.process_id()?).map(|p| p.1);
+        let job = crate::agents::foreground(self.child.process_id()?).map(|(pid, name)| (pid as i32, name))?;
         #[cfg(not(any(unix, windows)))]
-        None
+        let job: (i32, String) = None?;
+        if self.codex_resume.is_some() && self.codex_pid.get().is_none() && job.1.to_ascii_lowercase().contains("codex") {
+            self.codex_pid.set(Some(job.0));
+        }
+        Some(job)
     }
 
-    /// Pid of the pane's foreground process (the agent, while one runs).
+    pub fn foreground_process(&self) -> Option<String> {
+        self.foreground().map(|(_, name)| name)
+    }
+
     pub fn foreground_pid(&self) -> Option<i32> {
-        #[cfg(unix)]
-        return self.master.process_group_leader().map(crate::agents::foreground_job);
-        #[cfg(windows)]
-        return crate::agents::foreground(self.child.process_id()?).map(|p| p.0 as i32);
-        #[cfg(not(any(unix, windows)))]
-        None
+        self.foreground().map(|(pid, _)| pid)
+    }
+
+    /// Never reuse a previous launch's ID for a different agent in this pane.
+    pub fn codex_session(&self, pid: i32) -> Option<String> {
+        crate::agents::codex_session_id(pid).or_else(|| {
+            self.codex_resume.clone().filter(|_| self.codex_pid.get() == Some(pid))
+        })
     }
 
     /// The shell's current working directory, so new tabs/splits can open there.

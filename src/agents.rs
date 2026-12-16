@@ -7,7 +7,6 @@ use std::time::SystemTime;
 
 /// Extract desktop notifications from raw PTY output: OSC 9 (iTerm2 style, which Claude
 /// Code's `iterm2` notification channel uses) and OSC 777;notify (rxvt/Ghostty style).
-/// shortcut: a sequence split across two reads is missed; fine for short notifications.
 pub fn notifications(buf: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -34,7 +33,6 @@ pub fn notifications(buf: &[u8]) -> Vec<String> {
 /// The last folder a shell reported with OSC 9;9 ("ESC ] 9;9;"C:\path" BEL", the ConEmu /
 /// Windows Terminal sequence; PowerShell's `cd` doesn't change the process's own folder, so
 /// this is how Windows learns it).
-/// shortcut: a sequence split across two reads is missed; the next prompt reports it again.
 pub fn reported_cwd(buf: &[u8]) -> Option<PathBuf> {
     let mut found = None;
     let mut i = 0;
@@ -52,7 +50,7 @@ pub fn reported_cwd(buf: &[u8]) -> Option<PathBuf> {
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(hay, needle)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -78,6 +76,7 @@ pub struct Session {
     pub title: String,
     pub branch: String,
     pub modified: SystemTime,
+    path: PathBuf,
 }
 
 impl Session {
@@ -106,7 +105,7 @@ impl Session {
 }
 
 /// Saved Claude Code and Codex sessions, newest first (capped, since listing is done on open).
-pub fn list_sessions(limit: usize) -> Vec<Session> {
+pub fn list_sessions(limit: usize, cached: &[Session]) -> Vec<Session> {
     let Some(home) = dirs::home_dir() else { return Vec::new() };
     let mut files: Vec<(SystemTime, PathBuf, Tool)> = Vec::new();
     // Claude Code: ~/.claude/projects/<encoded cwd>/<session id>.jsonl
@@ -121,8 +120,12 @@ pub fn list_sessions(limit: usize) -> Vec<Session> {
             }
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.into_iter().take(limit).filter_map(|(modified, path, tool)| read_session(&path, tool, modified)).collect()
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
+    let previous: std::collections::HashMap<_, _> = cached.iter().map(|s| (&s.path, s)).collect();
+    files.into_iter().take(limit).filter_map(|(modified, path, tool)| {
+        previous.get(&path).filter(|s| s.modified == modified).map(|s| (*s).clone())
+            .or_else(|| read_session(&path, tool, modified))
+    }).collect()
 }
 
 fn read_dirs(dir: &Path) -> Vec<PathBuf> {
@@ -146,6 +149,7 @@ fn read_session(path: &Path, tool: Tool, modified: SystemTime) -> Option<Session
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path).ok()?;
     let mut s = Session {
+        path: path.to_owned(),
         tool,
         id: String::new(),
         cwd: PathBuf::new(),
@@ -210,6 +214,64 @@ fn user_text(content: &serde_json::Value) -> Option<String> {
     Some(text.lines().next().unwrap_or(text).chars().take(120).collect())
 }
 
+/// Prefer the rollout held open by this specific process. A folder or
+/// modification time cannot disambiguate two Codex panes in the same project.
+pub fn codex_session_id(pid: i32) -> Option<String> {
+    let mut found = None;
+    for path in open_files(pid) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name.strip_prefix("rollout-").and_then(|s| s.strip_suffix(".jsonl")) else { continue };
+        let Some(id) = stem.get(stem.len().saturating_sub(36)..) else { continue };
+        if id.len() != 36 || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        }) { continue; }
+        if found.as_deref().is_some_and(|other| other != id) { return None; }
+        found = Some(id.to_owned());
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn open_files(pid: i32) -> Vec<PathBuf> {
+    std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok()).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn open_files(pid: i32) -> Vec<PathBuf> {
+    use std::mem::{size_of, size_of_val};
+    // sys/proc_info.h: vnode_fdinfowithpath = proc_fileinfo followed by vnode_info_path.
+    #[repr(C)]
+    struct VnodePath {
+        flags: u32, status: u32, offset: i64, kind: i32, guard: u32,
+        vnode: libc::vnode_info_path,
+    }
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    let mut fds = [libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; 512];
+    let capacity = size_of_val(&fds) as i32;
+    // SAFETY: the initialized fd array is writable for exactly capacity bytes.
+    let bytes = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), capacity) };
+    if bytes <= 0 || bytes >= capacity { return Vec::new(); }
+    fds[..bytes as usize / size_of::<libc::proc_fdinfo>()].iter().filter_map(|fd| {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 { return None; }
+        let size = size_of::<VnodePath>() as i32;
+        // SAFETY: this C structure contains only integers and arrays, zero is valid.
+        let mut info: VnodePath = unsafe { std::mem::zeroed() };
+        // SAFETY: only use complete records, and bound the path to the kernel buffer.
+        let n = unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, (&mut info as *mut VnodePath).cast(), size) };
+        if n != size { return None; }
+        let bytes = info.vnode.vip_path.as_flattened();
+        // SAFETY: c_char and u8 have identical size and alignment.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
+        let name = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
+        Some(PathBuf::from(name.to_str().ok()?))
+    }).collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn open_files(_: i32) -> Vec<PathBuf> { Vec::new() }
+
 /// The pid to treat as a PTY's foreground job, given its process group leader. A pane started
 /// with a command (a restored `zsh -lc "claude --resume …; exec $SHELL -l"`) runs it without
 /// job control, inside the shell's own group, so the leader is the shell: look through it to
@@ -222,6 +284,21 @@ pub fn foreground_job(leader: i32) -> i32 {
     }
     // SAFETY: getpgid only reads the process table.
     child_pids(leader).into_iter().filter(|&c| unsafe { libc::getpgid(c) } == leader).max().unwrap_or(leader)
+}
+
+#[cfg(unix)]
+pub fn foreground(leader: i32) -> Option<(i32, String)> {
+    let pid = foreground_job(leader);
+    let name = process_name(pid)?;
+    // npm's Codex launcher runs the native client as a child of Node.
+    if name == "node" {
+        for child in child_pids(pid) {
+            if let Some(client) = process_name(child).filter(|n| n.starts_with("codex")) {
+                return Some((child, client));
+            }
+        }
+    }
+    Some((pid, name))
 }
 
 #[cfg(target_os = "macos")]

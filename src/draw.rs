@@ -5,7 +5,8 @@
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::SelectionRange;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::{Term, TermDamage};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
@@ -35,10 +36,18 @@ pub struct PaneCache {
     rows: Vec<Vec<Instance>>,
 }
 
+/// Shared across panes. A maximized tab needs only one large scratch buffer.
+#[derive(Default)]
+pub struct Snapshot {
+    damaged: Vec<bool>,
+    cells: Vec<Cell>,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct DrawStats {
     pub rows_built: usize,
     pub rows_cached: usize,
+    pub grid_wait: std::time::Duration,
 }
 
 pub struct Highlights<'a> {
@@ -55,21 +64,29 @@ struct Run {
     col0: usize,
     style: u8,
     fg: [f32; 3],
+    start: usize,
+}
+
+/// Keep all runs in a single row buffer. Reuse its capacity across damaged
+/// rows, including lines with many changes of color or style.
+#[derive(Default)]
+struct RowBuffer {
+    runs: Vec<Run>,
     cells: Vec<(char, u16)>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_pane(
-    r: &mut Renderer,
+pub fn snapshot(
+    frame: &mut Snapshot,
+    r: &Renderer,
     term: &mut Term<Listener>,
     cache: &mut PaneCache,
-    theme: &Theme,
     gx: f32,
     gy: f32,
     theme_gen: u64,
     search_gen: u64,
     hl: &Highlights,
-) -> DrawStats {
+) -> Colors {
     let rows = term.screen_lines();
     let cols = term.columns();
     let display_offset = term.grid().display_offset();
@@ -87,7 +104,9 @@ pub fn draw_pane(
     };
 
     // Which rows changed since the last frame?
-    let mut damaged = vec![false; rows];
+    let damaged = &mut frame.damaged;
+    damaged.clear();
+    damaged.resize(rows, false);
     let full = match term.damage() {
         TermDamage::Full => true,
         TermDamage::Partial(it) => {
@@ -104,13 +123,30 @@ pub fn draw_pane(
     if full {
         cache.rows.resize_with(rows, Vec::new);
         cache.key = Some(key);
+        damaged.fill(true);
     }
 
+    // Copy only damaged rows while holding the grid lock. Shaping, glyph
+    // uploads and instance generation can then proceed alongside parsing.
+    frame.cells.clear();
+    for (row, changed) in damaged.iter().enumerate() {
+        if *changed {
+            frame.cells.extend_from_slice(&term.grid()[Line(row as i32 - display_offset as i32)][..]);
+        }
+    }
+    *term.colors()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pane(r: &mut Renderer, frame: &Snapshot, cache: &mut PaneCache, theme: &Theme, colors: &Colors, gx: f32, gy: f32, hl: &Highlights) -> DrawStats {
+    let CacheKey { rows, cols, display_offset, selection, .. } = cache.key.unwrap();
+    let mut cells = frame.cells.chunks_exact(cols);
     let mut stats = DrawStats::default();
+    let mut buffer = RowBuffer::default();
     for row in 0..rows {
-        if full || damaged[row] {
+        if frame.damaged[row] {
             let mark = r.mark();
-            build_row(r, term, theme, row, display_offset, cols, gx, gy, selection, hl);
+            build_row(r, &mut buffer, cells.next().unwrap(), colors, theme, row, display_offset, gx, gy, selection, hl);
             let slot = &mut cache.rows[row];
             slot.clear();
             slot.extend_from_slice(r.since(mark));
@@ -126,11 +162,12 @@ pub fn draw_pane(
 #[allow(clippy::too_many_arguments)]
 fn build_row(
     r: &mut Renderer,
-    term: &Term<Listener>,
+    buffer: &mut RowBuffer,
+    grid_row: &[Cell],
+    colors: &Colors,
     theme: &Theme,
     row: usize,
     display_offset: usize,
-    cols: usize,
     gx: f32,
     gy: f32,
     selection: Option<SelectionRange>,
@@ -139,13 +176,14 @@ fn build_row(
     let (cw, ch) = r.cell();
     let line = Line(row as i32 - display_offset as i32);
     let y = gy + row as f32 * ch;
-    let colors = term.colors();
-    let grid_row = &term.grid()[line];
-    let mut runs: Vec<Run> = Vec::new();
-    let mut cur: Option<Run> = None;
+    // RegexIter yields ordered, non-overlapping matches, including wrapped lines.
+    let mut matches = &hl.matches[hl.matches.partition_point(|m| m.end().line < line)..];
+    let RowBuffer { runs, cells } = buffer;
+    runs.clear();
+    cells.clear();
+    cells.reserve(grid_row.len());
 
-    for col in 0..cols {
-        let cell = &grid_row[Column(col)];
+    for (col, cell) in grid_row.iter().enumerate() {
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
@@ -175,7 +213,10 @@ fn build_row(
 
         // Search highlights win over selection, which wins over the cell's own colors.
         let in_current = hl.current.is_some_and(|m| m.contains(&point));
-        if in_current || hl.matches.iter().any(|m| m.contains(&point)) {
+        while matches.first().is_some_and(|m| *m.end() < point) {
+            matches = &matches[1..];
+        }
+        if in_current || matches.first().is_some_and(|m| m.contains(&point)) {
             bg = if in_current { theme.search_current } else { theme.search_match };
             fg = if luma(bg) > 0.5 { [0.05; 3] } else { [0.95; 3] };
             default_bg = false;
@@ -203,41 +244,52 @@ fn build_row(
 
         let c = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
         let style = if hl.bosancica { text::BOSANCICA } else { bold as u8 * text::BOLD + cell.flags.contains(Flags::ITALIC) as u8 * text::ITALIC };
-        match &mut cur {
-            Some(run) if run.style == style && run.fg == fg => run.cells.push((c, (col - run.col0) as u16)),
+        let col0 = match runs.last() {
+            Some(run) if run.style == style && run.fg == fg => run.col0,
             _ => {
-                runs.extend(cur.take());
-                cur = Some(Run { col0: col, style, fg, cells: vec![(c, 0)] });
+                runs.push(Run { col0: col, style, fg, start: cells.len() });
+                col
             }
-        }
+        };
+        cells.push((c, (col - col0) as u16));
     }
-    runs.extend(cur.take());
     // Text after backgrounds so glyphs (and ligatures overhanging a cell) stay on top.
-    for run in &runs {
-        r.run(&run.cells, run.style, gx + run.col0 as f32 * cw, y, rgba(run.fg, 1.0));
+    for (i, run) in runs.iter().enumerate() {
+        let end = runs.get(i + 1).map_or(cells.len(), |next| next.start);
+        r.run(&cells[run.start..end], run.style, gx + run.col0 as f32 * cw, y, rgba(run.fg, 1.0));
     }
 }
 
 /// The cursor is drawn every frame (never cached): it's a handful of instances.
-pub fn draw_cursor(r: &mut Renderer, term: &Term<Listener>, theme: &Theme, gx: f32, gy: f32, focused: bool) {
+pub struct Cursor {
+    row: i32,
+    col: usize,
+    shape: CursorShape,
+    c: char,
+}
+
+pub fn cursor(term: &Term<Listener>) -> Option<Cursor> {
     let content = term.renderable_content();
     let cursor = content.cursor;
-    let offset = content.display_offset as i32;
-    let row = cursor.point.line.0 + offset;
+    let row = cursor.point.line.0 + content.display_offset as i32;
     if cursor.shape == CursorShape::Hidden || row < 0 || row as usize >= term.screen_lines() {
-        return;
+        return None;
     }
+    Some(Cursor { row, col: cursor.point.column.0, shape: cursor.shape, c: term.grid()[cursor.point].c })
+}
+
+pub fn draw_cursor(r: &mut Renderer, cursor: Cursor, colors: &Colors, theme: &Theme, gx: f32, gy: f32, focused: bool) {
     let (cw, ch) = r.cell();
-    let x = gx + cursor.point.column.0 as f32 * cw;
-    let y = gy + row as f32 * ch;
-    let cc = rgba(theme.resolve(Color::Named(NamedColor::Cursor), content.colors), 1.0);
+    let x = gx + cursor.col as f32 * cw;
+    let y = gy + cursor.row as f32 * ch;
+    let cc = rgba(theme.resolve(Color::Named(NamedColor::Cursor), colors), 1.0);
     let t = (r.scale * 2.0).round();
     match (cursor.shape, focused) {
         (CursorShape::Beam, true) => r.rect(x, y, t, ch, cc),
         (CursorShape::Underline, true) => r.rect(x, y + ch - t, cw, t, cc),
         (CursorShape::Block, true) => {
             r.rect(x, y, cw, ch, cc);
-            let c = term.grid()[Point::new(cursor.point.line, cursor.point.column)].c;
+            let c = cursor.c;
             r.run(&[(c, 0)], text::REGULAR, x, y, rgba(theme.bg, 1.0));
         }
         _ => {

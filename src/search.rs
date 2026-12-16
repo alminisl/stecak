@@ -21,6 +21,8 @@ pub struct Search {
     pub match_case: bool,
     /// The query isn't a valid regular expression.
     pub bad_regex: bool,
+    pub matches: Vec<Match>,
+    viewport: Option<(usize, usize, usize)>,
 }
 
 /// The query as a regex: escaped unless `regex`; case-insensitive unless `match_case` or the
@@ -46,6 +48,7 @@ fn pattern(query: &str, regex: bool, match_case: bool) -> String {
 impl Search {
     pub fn open(&mut self, pane: PaneId) {
         self.open = true;
+        self.viewport = None;
         self.pane = pane;
     }
 
@@ -65,6 +68,7 @@ impl Search {
     }
 
     pub fn set_query(&mut self, query: String, term: &mut Term<Listener>) {
+        self.viewport = None;
         self.query = query;
         self.regex = if self.query.is_empty() { None } else { RegexSearch::new(&pattern(&self.query, self.use_regex, self.match_case)).ok() };
         self.bad_regex = !self.query.is_empty() && self.regex.is_none();
@@ -99,6 +103,17 @@ impl Search {
         if let Some(m) = &self.current {
             scroll_into_view(term, *m.start());
         }
+    }
+
+    /// Cursor blinks and tab animations don't change the visible matches.
+    pub fn update_matches(&mut self, term: &Term<Listener>, fresh: bool) -> bool {
+        let view = (term.grid().display_offset(), term.screen_lines(), term.columns());
+        if !fresh && self.viewport == Some(view) { return false; }
+        self.viewport = Some(view);
+        let matches = self.visible_matches(term);
+        if matches == self.matches { return false; }
+        self.matches = matches;
+        true
     }
 
     /// All matches currently on screen, for highlighting.
